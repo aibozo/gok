@@ -1,0 +1,48 @@
+name: agentic-kg-staging
+
+services:
+  api:
+    image: "${STAGING_API_IMAGE:-agentic-kg-api}:${STAGING_IMAGE_TAG:-staging}"
+    restart: unless-stopped
+    env_file:
+      - ./staging.env
+    environment:
+      - PORT=8000
+      - ENVIRONMENT=${ENVIRONMENT:-staging}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - WEB_API_BASE_URL=${WEB_API_BASE_URL:-http://api:8000}
+    ports:
+      - "8000:8000"
+    depends_on:
+      - neo4j
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  web:
+    image: "${STAGING_WEB_IMAGE:-agentic-kg-web}:${STAGING_IMAGE_TAG:-staging}"
+    restart: unless-stopped
+    environment:
+      - API_BASE_URL=${PUBLIC_API_BASE_URL:-http://api:8000}
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
+  neo4j:
+    image: ${STAGING_NEO4J_IMAGE:-neo4j:5-community}
+    restart: unless-stopped
+    environment:
+      - NEO4J_AUTH=${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:-replace-me}
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+
+volumes:
+  neo4j_data:
+  neo4j_logs:

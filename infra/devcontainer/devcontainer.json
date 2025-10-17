@@ -1,0 +1,20 @@
+{
+  "name": "agentic-kg-starter",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "../../"
+  },
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:2": {}
+  },
+  "postCreateCommand": "pip install -r apps/api/requirements-dev.txt",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "ms-azuretools.vscode-docker"
+      ]
+    }
+  }
+}

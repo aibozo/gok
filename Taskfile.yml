@@ -1,0 +1,26 @@
+version: '3'
+tasks:
+  dev:
+    cmds:
+      - echo "Open two terminals: `make api` and `make web`"
+  api:
+    cmds:
+      - cd apps/api && uvicorn app.main:app --reload --port ${PORT:-8000}
+  web:
+    cmds:
+      - cd apps/web/public && python -m http.server ${WEB_PORT:-5173}
+  test:
+    cmds:
+      - cd apps/api && pytest -q
+  lint:
+    cmds:
+      - cd apps/api && ruff check .
+  format:
+    cmds:
+      - cd apps/api && ruff check --fix . && black .
+  compose:up:
+    cmds:
+      - docker compose up --build
+  compose:down:
+    cmds:
+      - docker compose down -v

@@ -1,0 +1,127 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agentic KG Chat</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <h1>Agentic KG</h1>
+        <button id="collapseSidebar" class="sidebar-toggle" aria-expanded="true" aria-controls="conversationList" title="Collapse conversation list">
+          <span class="chevron">«</span>
+        </button>
+        <button id="newChat" aria-label="New conversation">+ New chat</button>
+      </div>
+      <div id="conversationList" class="conversation-list"></div>
+      <div class="spacer"></div>
+      <div class="hint">Prototype UI</div>
+    </aside>
+    <main class="chat">
+      <header class="chat-header">
+        <input id="sessionTitle" class="session-title" value="" />
+        <div class="header-tools">
+          <select id="graphSelect" class="graph-select" title="Select knowledge graph">
+            <option value="">No graph connected</option>
+          </select>
+          <label class="iteration-control" title="Set per-run iteration cap">
+            <span>Iterations</span>
+            <input type="number" id="iterationInput" min="1" value="8" />
+          </label>
+          <div class="mode-toggle">
+            <label class="mode-option">
+              <input type="radio" name="mode" value="research" id="modeResearch" checked />
+              <span>🔬 Research</span>
+            </label>
+            <label class="mode-option">
+              <input type="radio" name="mode" value="discuss" id="modeDiscuss" />
+              <span>💬 Discuss</span>
+            </label>
+          </div>
+          <label class="tool"><input type="checkbox" id="useSearch" /> web_search</label>
+          <label class="upload">
+            <span>Upload files</span>
+            <input type="file" id="fileInput" multiple />
+          </label>
+        </div>
+        <div id="fileList" class="file-list"></div>
+      </header>
+      <section id="metricsPanel" class="metrics-panel">
+        <div class="metrics-header">
+          <h2>Run Metrics</h2>
+          <div class="metrics-actions">
+            <button id="metricsToggle" type="button" title="Toggle metrics details">Show details</button>
+            <button id="metricsClear" type="button" title="Clear metrics history">Clear</button>
+          </div>
+        </div>
+        <div id="metricsSummary" class="metrics-summary">
+          <div class="metric-card">
+            <span class="metric-label">Gap follow-ups</span>
+            <span id="metricGapFollowups" class="metric-value">–</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Duplicates skipped</span>
+            <span id="metricDuplicates" class="metric-value">–</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Cache additions</span>
+            <span id="metricCache" class="metric-value">–</span>
+          </div>
+        </div>
+        <div id="metricsDetails" class="metrics-details hidden">
+          <div class="metrics-chart">
+            <h3>Trend</h3>
+            <svg id="metricsChart" viewBox="0 0 320 120" role="img" aria-label="Metrics trend"></svg>
+            <div class="metrics-legend">
+              <span class="legend-item gap">Gap follow-ups</span>
+              <span class="legend-item dup">Duplicates skipped</span>
+              <span class="legend-item cache">Cache entries</span>
+            </div>
+          </div>
+          <div class="metrics-history">
+            <h3>History</h3>
+            <ul id="metricsHistory"></ul>
+          </div>
+        </div>
+      </section>
+      <section id="goalPanel" class="goals-panel">
+        <div class="goals-header">
+          <h2>Goal Ledger</h2>
+          <div id="goalSummary" class="goals-summary">No goals yet.</div>
+        </div>
+        <div id="goalStatus" class="goals-status"></div>
+        <ul id="goalList" class="goals-list"></ul>
+      </section>
+      <div id="messages" class="messages"></div>
+      <form id="composer" class="composer">
+        <input id="input" placeholder="Message Agentic KG..." autocomplete="off" />
+        <button type="submit">Send</button>
+      </form>
+    </main>
+    <button id="layoutToggle" class="layout-toggle" aria-label="Cycle layout focus" title="Cycle layout focus">⇆</button>
+    <aside class="graph-panel">
+      <div class="graph-header">
+        <h2>Knowledge Graph</h2>
+        <div class="graph-controls">
+          <select id="graphFilter">
+            <option value="all">All nodes</option>
+            <option value="recent">Recent additions</option>
+            <option value="connected">Connected only</option>
+          </select>
+          <input id="graphSearch" type="search" placeholder="Search nodes" />
+          <button id="refreshGraph" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="graphSummary" class="graph-summary">No graph data yet.</div>
+      <div class="graph-canvas">
+        <svg id="graphView" role="img" aria-label="Graph visualization"></svg>
+        <div id="graphEmpty" class="graph-empty">No nodes yet. Send a message to create concepts.</div>
+      </div>
+    </aside>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
