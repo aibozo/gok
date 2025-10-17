@@ -73,6 +73,10 @@ class OrchestratorConfig:
     max_queries_per_iteration: int = 4
     max_gap_suggestions: int = 3
     memory_top_k: int = 3
+    max_tokens_budget: Optional[int] = None
+    max_wallclock_seconds: Optional[float] = None
+    alignment_threshold: float = 0.6
+    novelty_threshold: float = 0.4
 
 
 @dataclass

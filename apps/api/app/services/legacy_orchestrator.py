@@ -4,7 +4,6 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 from ..services.llm import llm_stream, get_llm_client
 from ..services import session_store
 from .agents import WebSearchAgent, KnowledgeAgent, WebSearchResearchAgent, KGDiscussionAgent
-from .iterative_orchestrator import IterativeOrchestrator
 from .kg.graph_store import get_graph_store
 from .memory import AgentMemory, get_memory_store
 from .memory.schemas import WEBSEARCH_AGENT_MEMORY, KNOWLEDGE_AGENT_MEMORY
@@ -42,6 +41,9 @@ class Orchestrator:
         # New autonomous agents for research vs discuss modes
         self.research_agent = WebSearchResearchAgent(enable_memory=True)
         self.discussion_agent = KGDiscussionAgent(enable_memory=False)
+        # Lazy import to avoid circular imports during module initialization
+        from .iterative_orchestrator import IterativeOrchestrator
+
         self.iterative_orchestrator = IterativeOrchestrator()
 
     async def handle(

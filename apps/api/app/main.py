@@ -9,6 +9,7 @@ from .config_loader import CONFIG
 from .routes.chat import router as chat_router
 from .routes.graph import router as graph_router
 from .routes.sessions import router as sessions_router
+from .routes.research import router as research_router
 
 app = FastAPI(title="Agentic KG API", version="0.1.0")
 
@@ -24,6 +25,7 @@ app.include_router(health_router)
 app.include_router(chat_router)
 app.include_router(graph_router)
 app.include_router(sessions_router)
+app.include_router(research_router)
 
 
 @app.get("/metrics")

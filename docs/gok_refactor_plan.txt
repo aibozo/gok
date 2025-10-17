@@ -1,0 +1,146 @@
+Absolutely—there are a few tight refactors that will make gok feel deliberate, linear, and “research‑grade” while keeping the codebase small. I’ll outline what’s there today, then a concrete refactor plan (architecture + UI + reliability), with drop‑in code skeletons you can adapt.
+
+---
+
+WHAT YOU ALREADY HAVE (so we can build on it)
+- FastAPI backend and a static chat UI prototype that talks to it.
+- An in‑memory KG with optional Neo4j backend.
+- Dedup using simple embeddings; Docker Compose; and a small eval harness.
+
+This is a great starter. The issues you called out (rigid loop, abrupt cutoffs, serial feel, no live feedback) are symptoms of a single, synchronous agent loop that isn’t budget‑aware and has no event surface.
+
+---
+
+THE REFACTOR, IN 3 LAYERS
+
+Layer A — Agent loop & orchestration (make it budget‑aware, pausible, and linear)
+A1) Replace max_iters with an explicit “Budget” object + runtime awareness
+- Add a first‑class Budget that you pass into every step. Include fields: max_steps, max_tokens (optional), max_wallclock_s (optional), steps_used, tokens_used, started_at.
+- Provide helpers: remaining_steps() and should_stop() (checks steps, tokens, wallclock).
+- Inject budget awareness into prompts (e.g., “You have ~N steps remaining; prefer high‑yield actions”).
+
+A2) Promote a small state machine: Planner → Executor → Critic
+- Planner: decomposes the user query into a short, ordered Plan of Record (PoR): tasks, acceptance criteria.
+- Executor: runs step types (search, triage, open, extract, write_to_kg, synthesize).
+- Critic: after each cycle, verify on‑rails (alignment with the query + acceptance criteria) and gate the next cycle.
+- Each cycle increments the budget and emits events (see Layer B).
+
+A3) Make it pausible/resumable with a serialized AgentState
+- Define a single AgentState persisted per job (SQLite/Redis is enough). Fields: job_id, user_query, plan(list of Task), queue(deque of Step), in_progress(Step/None), completed(list of StepResult), budget(Budget), graph_diff(GraphDelta), status (running/paused/done/stopped_limit/error).
+- Add endpoints: /research/{job_id}/pause, /resume, /cancel; state is flushed on every step.
+
+A4) Concurrency without chaos
+- Keep the user experience linear while running safe concurrency behind the scenes:
+  • Run search providers (Brave/Tavily) in parallel and triage top‑k snippets concurrently.
+  • Serialize synthesis and graph writes so the transcript reads like a story, not a race.
+
+A5) Graceful end instead of abrupt cutoff
+- Before stopping (budget limit/time), run a mandatory finalization step:
+  • Summarize what’s done, what’s missing, and next steps with proposed budget.
+  • Materialize partial KG updates (GraphDelta → actual writes) or leave a staged diff the user can apply.
+
+Layer B — UX & events (show the work, make it feel “alive”)
+B1) Event bus + Server‑Sent Events (SSE) or WebSocket
+- Add an internal Event model that the runner emits for: step_started, step_completed, plan_updated, budget, graph_delta, finalized, status.
+- Expose GET /research/{job_id}/events (SSE). In the static UI, subscribe and render timeline, budget, and live KG diff.
+
+B2) Minimal but effective UI scaffolding
+- Timeline: each step is a card that flips through statuses (planned → running → done/failed).
+- Progress: show remaining steps and budget burn‑down.
+- Controls: Pause / Resume / Cancel buttons wired to the control endpoints.
+- Live KG preview: show a diff (new/merged nodes, relations) with per‑claim provenance.
+- “On‑rails” indicator: a small badge “On track / Needs focus” powered by the Critic’s alignment score.
+
+Layer C — Research quality & KG integrity
+C1) Planner discipline (keep it on‑rails)
+- Encode a short PoR schema and acceptance criteria. Ask the model to re‑render the PoR each cycle with a 1‑line rationale. If drift > threshold (embedding similarity of current step goal vs original query), Critic forces refocus.
+
+C2) Step taxonomy (make the loop legible)
+- search(query, providers=[brave,tavily])
+- triage(results) → candidates
+- open(url) → doc
+- extract(doc) → claims/entities/edges (JSON schema; Pydantic models)
+- reconcile(claims) → graph_diff (canonicalize names, aliases, IDs)
+- write(graph_diff) → KG
+- synthesize() → narrative + citations + gaps
+
+C3) Dynamic budgeting policy (no more static max_iters)
+- Start with a split like 50% discover (search/triage), 30% extract/reconcile, 20% synthesize; reweight after each cycle using a Critic heuristic:
+  • If doc hit‑rate < 0.4 → spend next 3 steps on search variants.
+  • If graph_diff size grew but coverage < 60% → spend on extraction.
+  • If acceptance criteria mostly green → allocate to synthesis/closure.
+
+C4) Extraction + reconciliation with provenance
+- Require each edge to carry [source_url, snippet, line_span, confidence].
+- Reconciliation: keep embeddings, add symbolic heuristics: case/diacritic normalization, alias tables, type‑aware keys (e.g., Company(name,country)), LSH or n‑gram fingerprints.
+- Only write to the KG after passing a duplicate+conflict pre‑check; otherwise leave it in GraphDelta (preview).
+
+C5) Ranking & drift guards
+- Score search results by recency * quality * topicality (quality via domain whitelist/blacklist, topicality via embedding sim to task).
+- Abort heuristics: If 3 consecutive tool calls return low‑signal (< N novel facts), Critic forces plan revision.
+
+Suggested code layout (increments; no framework rewrites)
+apps/
+  api/app/
+    main.py                         (+ new routes: /research, /events, /control)
+    orchestrator/
+      state.py                      (AgentState, Budget, Task, Step, StepResult, GraphDelta)
+      steps.py                      (search/triage/open/extract/reconcile/write/synthesize)
+      runner.py                     (async loop, emits events, manages budget)
+      critic.py                     (drift/quality checks + budget reallocation policy)
+      planner.py                    (initial/revised PoR and acceptance criteria)
+      events.py                     (Event dataclasses + SSE publisher)
+    adapters/
+      search/brave.py               (parallel search adapters)
+      search/tavily.py
+      graph/memory_store.py         (current default)
+      graph/neo4j_store.py          (optional)
+    telemetry/
+      otel.py                       (OpenTelemetry spans for every step & LLM call)
+  web/public/
+    index.html + app.js             (EventSource timeline + controls + graph preview)
+
+API sketch (so the UI can feel responsive)
+- POST /research → { job_id } (creates job + initial PoR)
+- GET /research/{job_id}/events → SSE stream of Event JSON
+- POST /research/{job_id}/control {action: pause|resume|cancel} → {status}
+- GET /research/{job_id} → current AgentState snapshot (for page reloads)
+
+Guardrails that keep the plan from going off the rails
+- Alignment score each cycle: sim(user_query, current_task_goal). Low → Critic asks Planner to revise PoR.
+- Coverage score: how many acceptance criteria are green/amber/red.
+- Novelty score: new facts vs already in KG; if low, expand search breadth rather than depth.
+- Source quality floor: disallow low‑reputation domains unless explicitly permitted.
+
+Evals & reliability (incremental, cheap)
+- Extend tiny eval harness:
+  • Contract tests for extraction: strict JSON schema; fail on partial/invalid.
+  • Golden research scripts: frozen prompts + mock search results → stable expected KG deltas and summaries.
+  • Trace sampling: store per‑step inputs/outputs and derived scores for inspection.
+
+Sample bits you can paste in (pseudocode)
+1) Runner loop (budget‑aware, pausible, eventful): async loop that checks Budget.should_stop(), processes a Step, emits events, lets Critic revise plan, increments steps, then finalizes with a summary when done.
+2) SSE endpoint: GET /research/{job_id}/events returns an EventSource stream.
+3) Front‑end timeline: subscribe via EventSource, update budget, append timeline cards, render graph deltas, and wire pause/resume/cancel buttons.
+
+Configuration knobs to expose (kill the static max iters feeling)
+agent:
+  max_steps: 28          (default; user can override per run)
+  max_wallclock_s: 180   (safety cap)
+  strategy:
+    search_topk: 8
+    triage_topk: 5
+    min_source_quality: 0.5
+    budget_split: {discover: 0.5, extract: 0.3, synthesize: 0.2}
+ui:
+  stream: sse            (or websocket)
+graph:
+  backend: memory        (or neo4j)
+
+WHY THIS ADDRESSES YOUR PAIN POINTS
+- Feels rigid/serial → Parallelize where safe, serialize synthesis; show a linear timeline.
+- Goes off the rails → Critic + alignment/coverage/novelty scores gate every cycle.
+- Max iters are static / agent unaware → Budget is explicit, surfaced to the LLM and the UI; graceful finalization.
+- Cutoff mid‑task → Finalization step always runs; partials become a GraphDelta the user can apply.
+- Not pausable / no feedback → SSE/WebSocket stream + pause/resume/cancel + progress + live KG diff.
+- Research feels unpolished → Acceptance criteria, per‑claim provenance, and ranked sources make outputs defensible.

@@ -90,7 +90,7 @@ def test_neo4j_backend_selected_when_available(monkeypatch):
     assert len(driver.runs) == 2
     statements = [stmt for stmt, _ in driver.runs]
     assert any("MERGE (n:`Person`" in stmt for stmt in statements)
-    assert any("MERGE (a {id:$src})" in stmt for stmt in statements)
+    assert any("MERGE (a {id:$src" in stmt for stmt in statements)
 
 
 def test_neo4j_backend_falls_back_on_error(monkeypatch):

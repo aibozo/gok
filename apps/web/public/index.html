@@ -49,6 +49,27 @@
         </div>
         <div id="fileList" class="file-list"></div>
       </header>
+      <section id="researchPanel" class="research-panel">
+        <div class="research-header">
+          <h2>Research Run</h2>
+          <div class="research-controls" role="group" aria-label="Research run controls">
+            <button id="startResearch" type="button">Start run</button>
+            <button id="pauseResearch" type="button" disabled>Pause</button>
+            <button id="resumeResearch" type="button" disabled>Resume</button>
+            <button id="cancelResearch" type="button" disabled>Cancel</button>
+          </div>
+        </div>
+        <div id="researchStatus" class="research-status" role="status" aria-live="polite">No active research run.</div>
+        <div id="researchGating" class="research-gating hidden" role="alert" aria-live="assertive">
+          <div class="gating-header">
+            <span id="researchGatingBadge" class="gating-badge">Revision required</span>
+          </div>
+          <p id="researchGatingMessage" class="gating-message"></p>
+          <ul id="researchGatingList" class="gating-list"></ul>
+          <p id="researchGatingFollowups" class="gating-followups"></p>
+        </div>
+        <ul id="researchTimeline" class="research-timeline" aria-label="Research timeline"></ul>
+      </section>
       <section id="metricsPanel" class="metrics-panel">
         <div class="metrics-header">
           <h2>Run Metrics</h2>

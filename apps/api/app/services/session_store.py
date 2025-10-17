@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Sequence
 
 from ..config_loader import CONFIG
+from .orchestrator.state import AgentState
 
 
 @dataclass
@@ -141,6 +142,18 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             name TEXT NOT NULL,
             created_at REAL NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS research_jobs (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            created_at REAL NOT NULL,
+            FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_research_jobs_session ON research_jobs(session_id);
         """
     )
     _ensure_column(conn, "sessions", "active_graph_id", "TEXT")
@@ -175,6 +188,69 @@ def configure_for_tests(db_path: str = ":memory:", ttl_seconds: float = 604800.0
 def set_ttl(seconds: float) -> None:
     global _TTL_SECONDS
     _TTL_SECONDS = seconds
+
+
+def save_research_state(state: AgentState) -> None:
+    """Persist the latest agent state snapshot."""
+    conn = _ensure_connection()
+    payload = state.to_json()
+    with _DB_LOCK:
+        conn.execute(
+            """
+            INSERT INTO research_jobs (id, session_id, state_json, status, updated_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                session_id=excluded.session_id,
+                state_json=excluded.state_json,
+                status=excluded.status,
+                updated_at=excluded.updated_at
+            """,
+            (
+                state.job_id,
+                state.session_id,
+                payload,
+                state.status,
+                state.updated_at,
+                state.created_at,
+            ),
+        )
+        conn.commit()
+
+
+def get_research_state(job_id: str) -> Optional[AgentState]:
+    """Load a stored agent state by job identifier."""
+    conn = _ensure_connection()
+    with _DB_LOCK:
+        row = conn.execute(
+            "SELECT state_json FROM research_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+    if not row:
+        return None
+    return AgentState.from_json(row["state_json"])
+
+
+def list_research_states(session_id: Optional[str] = None) -> List[AgentState]:
+    """Return job states for a session (or all sessions if session_id not provided)."""
+    conn = _ensure_connection()
+    with _DB_LOCK:
+        if session_id:
+            rows = conn.execute(
+                "SELECT state_json FROM research_jobs WHERE session_id = ? ORDER BY updated_at DESC",
+                (session_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT state_json FROM research_jobs ORDER BY updated_at DESC"
+            ).fetchall()
+    return [AgentState.from_json(row["state_json"]) for row in rows]
+
+
+def delete_research_state(job_id: str) -> None:
+    """Remove a stored job."""
+    conn = _ensure_connection()
+    with _DB_LOCK:
+        conn.execute("DELETE FROM research_jobs WHERE id = ?", (job_id,))
+        conn.commit()
 
 
 def create_session(title: Optional[str] = None) -> SessionRecord:

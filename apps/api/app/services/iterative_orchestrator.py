@@ -5,9 +5,11 @@ their own LLM clients and extract knowledge inline during research, not in final
 """
 
 import asyncio
+import copy
 import json
 import logging
 import time
+import uuid
 from collections import Counter
 from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 
@@ -25,6 +27,7 @@ from .cache import get_url_cache
 from .search_coordinator import SearchCoordinator
 from .embeddings import embed_text
 from ..config_loader import CONFIG
+from .orchestrator.state import AgentState, Budget, PlanTask, StepResult
 
 logger = logging.getLogger(__name__)
 metrics_logger = logging.getLogger("orchestrator.metrics")
@@ -46,6 +49,51 @@ PROM_CACHE_NEW_ENTRIES = PromCounter(
     "iterative_orchestrator_cache_new_entries_total",
     "Number of new cache entries added during execution",
 )
+
+
+def _control_should_pause(job_control: Optional[Any]) -> bool:
+    if not job_control:
+        return False
+    handler = getattr(job_control, "should_pause", None)
+    if callable(handler):
+        try:
+            return bool(handler())
+        except Exception:  # pragma: no cover - defensive
+            logger.warning("job_control.should_pause() failed", exc_info=True)
+            return False
+    return False
+
+
+def _control_should_cancel(job_control: Optional[Any]) -> bool:
+    if not job_control:
+        return False
+    handler = getattr(job_control, "should_cancel", None)
+    if callable(handler):
+        try:
+            return bool(handler())
+        except Exception:  # pragma: no cover - defensive
+            logger.warning("job_control.should_cancel() failed", exc_info=True)
+            return False
+    return False
+
+
+async def _control_wait_for_resume(job_control: Optional[Any]) -> None:
+    if not job_control:
+        return
+    waiter = getattr(job_control, "wait_for_resume", None)
+    if callable(waiter):
+        await waiter()
+
+
+def _control_notify_status(job_control: Optional[Any], status: str) -> None:
+    if not job_control:
+        return
+    notifier = getattr(job_control, "notify_status", None)
+    if callable(notifier):
+        try:
+            notifier(status)
+        except Exception:  # pragma: no cover - defensive
+            logger.debug("job_control.notify_status failed", exc_info=True)
 
 
 class IterativeOrchestrator:
@@ -86,6 +134,20 @@ class IterativeOrchestrator:
         self.max_queries_per_iteration = max(1, CONFIG.orchestrator.max_queries_per_iteration)
         self.max_gap_suggestions = max(0, CONFIG.orchestrator.max_gap_suggestions)
         self.memory_top_k = max(1, CONFIG.orchestrator.memory_top_k)
+        self.alignment_threshold = getattr(CONFIG.orchestrator, "alignment_threshold", 0.6) or 0.6
+        self.novelty_threshold = getattr(CONFIG.orchestrator, "novelty_threshold", 0.4) or 0.4
+        self.verification_skip_if_no_delta = bool(
+            getattr(CONFIG.orchestrator, "verification_skip_if_no_delta", True)
+        )
+        self.verification_max_graph_chars = max(
+            400, int(getattr(CONFIG.orchestrator, "verification_max_graph_chars", 1600) or 1600)
+        )
+        self.verification_max_delta_chars = max(
+            200, int(getattr(CONFIG.orchestrator, "verification_max_delta_chars", 1200) or 1200)
+        )
+        self.verification_max_search_digest = max(
+            1, int(getattr(CONFIG.orchestrator, "verification_max_search_digest", 3) or 3)
+        )
         hard_limit = getattr(CONFIG.orchestrator, "max_iterations_hard", None)
         if hard_limit is None or hard_limit < self.max_iterations:
             hard_limit = self.max_iterations * 2
@@ -138,6 +200,9 @@ class IterativeOrchestrator:
         intent: Optional[str] = None,
         graph_id: Optional[str] = None,
         options: Optional[Dict[str, Any]] = None,
+        agent_state: Optional[AgentState] = None,
+        budget: Optional[Budget] = None,
+        job_control: Optional[Any] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Stream iterative refinement process with planning and verification.
 
@@ -164,6 +229,15 @@ class IterativeOrchestrator:
             except (TypeError, ValueError):
                 return None
 
+        def _coerce_positive_float(value: Any) -> Optional[float]:
+            try:
+                if value is None:
+                    return None
+                fvalue = float(value)
+                return fvalue if fvalue > 0 else None
+            except (TypeError, ValueError):
+                return None
+
         effective_max = _coerce_positive_int(options.get("max_iterations")) or self.max_iterations
         hard_override = _coerce_positive_int(options.get("max_iterations_hard"))
         default_hard = self.max_iterations_hard
@@ -176,6 +250,36 @@ class IterativeOrchestrator:
 
         overall_metrics["applied_max_iterations"] = effective_max
         overall_metrics["applied_max_iterations_hard"] = effective_hard
+
+        default_budget_max_tokens = getattr(CONFIG.orchestrator, "max_tokens_budget", None)
+        if default_budget_max_tokens is not None:
+            default_budget_max_tokens = _coerce_positive_int(default_budget_max_tokens)
+
+        default_budget_wallclock = getattr(CONFIG.orchestrator, "max_wallclock_seconds", None)
+        if default_budget_wallclock is not None:
+            default_budget_wallclock = _coerce_positive_float(default_budget_wallclock)
+
+        budget_max_tokens = _coerce_positive_int(options.get("max_tokens"))
+        if budget_max_tokens is None:
+            budget_max_tokens = default_budget_max_tokens
+
+        wallclock_override = _coerce_positive_float(options.get("max_wallclock_s"))
+        if wallclock_override is None:
+            wallclock_override = default_budget_wallclock
+
+        if budget is None:
+            budget = Budget(
+                max_steps=effective_hard,
+                max_tokens=budget_max_tokens,
+                max_wallclock_s=wallclock_override,
+            )
+        else:
+            if budget.max_steps <= 0:
+                budget.max_steps = effective_hard
+            if budget.max_tokens is None and budget_max_tokens:
+                budget.max_tokens = budget_max_tokens
+            if budget.max_wallclock_s is None and wallclock_override:
+                budget.max_wallclock_s = wallclock_override
 
         def telemetry(stage: str, status: str, **extra: Any) -> Dict[str, Any]:
             payload = {
@@ -207,6 +311,7 @@ class IterativeOrchestrator:
             config_max_iterations_hard=self.max_iterations_hard,
             applied_max_iterations=effective_max,
             applied_max_iterations_hard=effective_hard,
+            step_type="iteration",
         )
 
         # Load memories for this session
@@ -215,7 +320,7 @@ class IterativeOrchestrator:
         # Extract user query
         user_query = messages[-1].get("content", "") if messages else ""
         if not user_query:
-            yield telemetry("iterative_orchestration", "error", error="No query provided")
+            yield telemetry("iterative_orchestration", "error", error="No query provided", step_type="iteration")
             yield {
                 "event": "message.complete",
                 "data": {
@@ -226,7 +331,44 @@ class IterativeOrchestrator:
             }
             return
 
+        # Ensure session record exists for downstream persistence (e.g., research state FK)
+        try:
+            session_store.ensure_session(session_id)
+        except Exception:  # pragma: no cover - defensive
+            logger.warning("Failed to ensure session exists for %s", session_id, exc_info=True)
+
+        job_identifier = None
+        if isinstance(options.get("job_id"), str) and options.get("job_id"):
+            job_identifier = options["job_id"]
+        elif agent_state is not None:
+            job_identifier = agent_state.job_id
+        else:
+            job_identifier = str(uuid.uuid4())
+
+        if agent_state is None:
+            budget.started_at = budget.started_at if budget.started_at else time.time()
+            agent_state = AgentState(
+                job_id=job_identifier,
+                session_id=session_id,
+                user_query=user_query,
+                budget=budget,
+                status="running",
+            )
+        else:
+            agent_state.status = "running"
+            agent_state.user_query = user_query or agent_state.user_query
+            agent_state.budget.max_steps = budget.max_steps
+            agent_state.budget.max_tokens = budget.max_tokens
+            agent_state.budget.max_wallclock_s = budget.max_wallclock_s
+            budget = agent_state.budget
+        agent_state.touch()
+        session_store.save_research_state(agent_state)
+        _control_notify_status(job_control, "running")
+
         goal_state = await self._initialize_goal_ledger(user_query)
+        agent_state.metadata["goal_ledger"] = self._goal_state_snapshot(goal_state)
+        agent_state.touch()
+        session_store.save_research_state(agent_state)
         active_goals = sum(1 for goal in goal_state["goals"] if goal["status"] != "complete")
         yield telemetry(
             "goals",
@@ -248,8 +390,75 @@ class IterativeOrchestrator:
         completeness_scores = []
         assessment: Dict[str, Any] = {"completeness_score": 0.0, "recommendation": "unknown"}
         termination_reason: Optional[str] = None
+        last_assessment: Optional[Dict[str, Any]] = None
 
         while not kg_complete and iteration < effective_hard:
+            if _control_should_cancel(job_control):
+                termination_reason = termination_reason or "cancelled"
+                agent_state.status = "cancelled"
+                agent_state.touch()
+                session_store.save_research_state(agent_state)
+                yield telemetry(
+                    "iteration",
+                    "cancelled",
+                    iteration=iteration,
+                    reason="cancel_requested",
+                    step_type="iteration",
+                )
+                break
+
+            if budget.should_stop():
+                termination_reason = termination_reason or "budget_exhausted"
+                yield telemetry(
+                    "iteration",
+                    "budget_stop",
+                    iteration=iteration,
+                    steps_used=budget.steps_used,
+                    step_type="iteration",
+                )
+                break
+
+            if _control_should_pause(job_control):
+                agent_state.status = "paused"
+                agent_state.touch()
+                session_store.save_research_state(agent_state)
+                yield telemetry(
+                    "iteration",
+                    "paused",
+                    iteration=iteration + 1,
+                    step_type="iteration",
+                )
+                _control_notify_status(job_control, "paused")
+                await _control_wait_for_resume(job_control)
+                if _control_should_cancel(job_control):
+                    termination_reason = termination_reason or "cancelled"
+                    agent_state.status = "cancelled"
+                    agent_state.touch()
+                    session_store.save_research_state(agent_state)
+                    yield telemetry(
+                        "iteration",
+                        "cancelled",
+                        iteration=iteration,
+                        reason="cancel_requested",
+                        step_type="iteration",
+                    )
+                    break
+                agent_state.status = "running"
+                agent_state.touch()
+                session_store.save_research_state(agent_state)
+                _control_notify_status(job_control, "running")
+                if budget.should_stop():
+                    termination_reason = termination_reason or "budget_exhausted"
+                    yield telemetry(
+                        "iteration",
+                        "budget_stop",
+                        iteration=iteration,
+                        steps_used=budget.steps_used,
+                        step_type="iteration",
+                    )
+                    break
+                continue
+
             iteration_start = time.perf_counter()
             duplicates_skipped = 0
             cache_new_entries = 0
@@ -260,10 +469,38 @@ class IterativeOrchestrator:
                 iteration=iteration + 1,
                 max_iterations=effective_max,
                 soft_limit=soft_limit_reached,
+                step_type="iteration",
             )
+            step_id = f"iteration-{iteration + 1}"
+            step_record = StepResult(
+                step_id=step_id,
+                step_type="iteration",
+                status="running",
+                started_at=time.time(),
+            )
+            agent_state.in_progress_step = {
+                "step_id": step_id,
+                "type": "iteration",
+                "iteration": iteration + 1,
+            }
+            agent_state.metadata.setdefault("timeline", []).append(
+                {
+                    "iteration": iteration + 1,
+                    "status": "running",
+                    "started_at": step_record.started_at,
+                }
+            )
+            agent_state.touch()
+            session_store.save_research_state(agent_state)
 
             cache_stats = url_cache.get_stats()
             graph_summary, gap_suggestions, graph_summary_data = self._summarize_graph(active_graph_id)
+            pre_graph_counts = {
+                "nodes": graph_summary_data.get("total_nodes", 0),
+                "edges": graph_summary_data.get("total_edges", 0),
+            }
+            revision_entry = self._peek_plan_revision(agent_state)
+            appended_revision_queries: List[str] = []
 
             # Phase 1: Planning (Gemini Thinking Mode)
             logger.info(f"Iteration {iteration + 1}: Planning phase")
@@ -275,7 +512,70 @@ class IterativeOrchestrator:
                 graph_summary,
                 gap_suggestions,
                 goal_state,
+                revision_directives=revision_entry,
             )
+            if revision_entry:
+                appended_revision_queries = self._apply_revision_directives(plan, revision_entry)
+
+            plan_tasks, plan_task_mapping = self._convert_plan_to_tasks(plan, iteration)
+            if revision_entry:
+                revision_tasks = self._build_revision_tasks(revision_entry, iteration, len(plan_tasks))
+                if revision_tasks:
+                    plan_tasks.extend(revision_tasks)
+            if plan_tasks:
+                agent_state.plan = plan_tasks
+            else:
+                plan_task_mapping = {}
+            agent_state.pending_steps = [
+                {
+                    "type": "search",
+                    "query": query_obj.get("query"),
+                    "iteration": iteration + 1,
+                    "plan_task_id": plan_task_mapping.get(idx),
+                }
+                for idx, query_obj in enumerate(plan.get("search_queries", []) or [])
+                if isinstance(query_obj, dict) and query_obj.get("query")
+            ]
+            plan_task_dicts = [task.to_dict() for task in plan_tasks]
+            plan_history_entry = {
+                "iteration": iteration + 1,
+                "analysis": plan.get("analysis"),
+                "plan_tasks": plan_task_dicts,
+                "queries": [
+                    {
+                        "query": query_obj.get("query"),
+                        "rationale": query_obj.get("rationale"),
+                        "goal_id": query_obj.get("goal_id"),
+                    }
+                    for query_obj in plan.get("search_queries", [])
+                    if isinstance(query_obj, dict)
+                ],
+            }
+            if revision_entry:
+                plan_history_entry["revision_applied"] = {
+                    "revision_id": revision_entry.get("revision_id"),
+                    "appended_queries": list(appended_revision_queries),
+                    "reasons": revision_entry.get("reasons", []),
+                    "refocus": revision_entry.get("refocus", []),
+                }
+            agent_state.metadata.setdefault("plan_history", []).append(plan_history_entry)
+            agent_state.metadata["plan_task_mapping"] = plan_task_mapping
+            agent_state.metadata["pre_graph_counts"] = pre_graph_counts
+            if revision_entry:
+                self._mark_revision_applied(agent_state, revision_entry, iteration, appended_revision_queries)
+                yield telemetry(
+                    "gating",
+                    "plan_revision_applied",
+                    iteration=iteration + 1,
+                    step_type="gating",
+                    revision_id=revision_entry.get("revision_id"),
+                    appended_queries=appended_revision_queries,
+                    reasons=revision_entry.get("reasons", []),
+                    refocus=revision_entry.get("refocus", []),
+                )
+            agent_state.metadata["last_revision_appended_queries"] = list(appended_revision_queries)
+            agent_state.touch()
+            session_store.save_research_state(agent_state)
 
             goal_focus_summary = self._update_goal_state_from_plan(goal_state, plan, iteration)
             if goal_focus_summary:
@@ -285,6 +585,7 @@ class IterativeOrchestrator:
                     iteration=iteration + 1,
                     **goal_focus_summary,
                     goal_state=self._goal_state_snapshot(goal_state),
+                    step_type="goal",
                 )
 
             yield telemetry(
@@ -293,11 +594,16 @@ class IterativeOrchestrator:
                 iteration=iteration + 1,
                 queries_planned=len(plan.get("search_queries", [])),
                 reasoning=plan.get("analysis", ""),
+                plan=plan,
+                plan_tasks=plan_task_dicts,
+                gap_suggestions=gap_suggestions,
+                graph_summary=graph_summary_data,
                 metrics={
                     "gap_suggestions": len(gap_suggestions),
                     "graph_total_nodes": graph_summary_data.get("total_nodes", 0),
                     "graph_total_edges": graph_summary_data.get("total_edges", 0),
                 },
+                step_type="plan",
             )
 
             last_score = completeness_scores[-1] if completeness_scores else 0.0
@@ -306,7 +612,12 @@ class IterativeOrchestrator:
                 if self._are_goals_complete(goal_state) and last_score >= self.completeness_threshold:
                     logger.info("Planner recommends termination (all goals complete and threshold met)")
                     termination_reason = termination_reason or "planner_threshold_met"
-                    yield telemetry("planning", "early_termination", iteration=iteration + 1)
+                    yield telemetry(
+                        "planning",
+                        "early_termination",
+                        iteration=iteration + 1,
+                        step_type="plan",
+                    )
                     break
                 logger.info("Planner termination deferred because goals remain pending or threshold not met")
                 yield telemetry(
@@ -316,6 +627,7 @@ class IterativeOrchestrator:
                     pending_goals=self._pending_goal_ids(goal_state),
                     goal_state=self._goal_state_snapshot(goal_state),
                     last_completeness=last_score,
+                    step_type="goal",
                 )
 
             gap_followups_count = 0
@@ -323,9 +635,17 @@ class IterativeOrchestrator:
 
             # Phase 2: Execution (Autonomous Agent Research)
             if "web_search" in tools or intent == "search":
+                triage_step_started = time.time()
+                executed_queries = 0
+                successful_searches = 0
+                total_entities_extracted = 0
 
-                async def run_search_task(query: str, index: int):
+                async def run_search_task(query_obj: Dict[str, Any], index: int, plan_task_id: Optional[str]):
+                    nonlocal total_entities_extracted, successful_searches
+                    query = query_obj.get("query", "")
                     async with search_semaphore:
+                        started_at = time.time()
+                        is_gap_followup = bool(query_obj.get("gap_reason"))
                         agent = WebSearchResearchAgent(enable_memory=False)
                         shared_memory_context = self._build_shared_memory_context(query)
                         cache_stats_before = url_cache.get_stats().copy()
@@ -360,6 +680,11 @@ class IterativeOrchestrator:
                             if result.success:
                                 findings_text = result.data.get("findings", "")
                                 extraction_count = result.data.get("entities_extracted", 0)
+                                successful_searches += 1
+                                try:
+                                    total_entities_extracted += int(extraction_count or 0)
+                                except (TypeError, ValueError):
+                                    pass
                                 logger.info(
                                     "Agent extracted %s entities inline for query=%s",
                                     extraction_count,
@@ -376,13 +701,31 @@ class IterativeOrchestrator:
                                 "cache",
                                 "update",
                                 iteration=iteration + 1,
+                                step_type="cache",
                                 query=query[:180],
                                 cache_total=cache_stats_after.get("total_urls", 0),
                                 cache_domains=cache_stats_after.get("unique_domains", 0),
                                 cache_new=cache_new,
+                                plan_task_id=plan_task_id,
+                                gap_followup=is_gap_followup,
                                 shared_memory_hit=bool(shared_memory_context),
                             )
                         )
+
+                        payloads.append(
+                            telemetry(
+                                "execution",
+                                "search_success" if result and result.success else "search_failed",
+                                iteration=iteration + 1,
+                                step_type="search",
+                                plan_task_id=plan_task_id,
+                                query=query[:180],
+                                success=bool(result and result.success),
+                                gap_followup=is_gap_followup,
+                            )
+                        )
+
+                        completed_at = time.time()
 
                         return {
                             "result": result,
@@ -391,9 +734,14 @@ class IterativeOrchestrator:
                             "query": query,
                             "index": index,
                             "cache_new": cache_new,
+                            "plan_task_id": plan_task_id,
+                            "gap_followup": is_gap_followup,
+                            "started_at": started_at,
+                            "completed_at": completed_at,
                         }
 
                 search_queries = list(plan.get("search_queries", []))
+                search_prepared_total = len(search_queries)
                 gap_followups_count = 0
                 search_queries, gap_events = self._augment_with_gap_queries(
                     search_queries,
@@ -414,22 +762,29 @@ class IterativeOrchestrator:
                     query = query_obj.get("query", "")
                     if not query:
                         continue
-                    if search_coordinator.is_duplicate(query):
+                    key = query.strip().lower()
+                    plan_task_id = plan_task_mapping.get(idx)
+                    if search_coordinator.is_duplicate(key):
                         logger.info("Skipping duplicate query: %s", query)
                         yield telemetry(
                             "search",
                             "skipped_duplicate",
                             iteration=iteration + 1,
+                            step_type="search",
                             query=query[:180],
+                            plan_task_id=plan_task_id,
                         )
                         duplicates_skipped += 1
                         continue
-                    search_coordinator.register(query)
-                    search_tasks.append(asyncio.create_task(run_search_task(query, idx)))
+                    search_coordinator.register(key)
+                    search_tasks.append(
+                        asyncio.create_task(run_search_task(query_obj, idx, plan_task_id))
+                    )
 
                 if search_tasks:
                     for completed in asyncio.as_completed(search_tasks):
                         outcome = await completed
+                        executed_queries += 1
                         for payload in outcome["payloads"]:
                             yield payload
 
@@ -439,6 +794,36 @@ class IterativeOrchestrator:
                             if outcome["findings"]:
                                 iteration_findings.append(outcome["findings"])
                         cache_new_entries += outcome.get("cache_new", 0)
+                        search_status = "completed" if result and result.success else "failed"
+                        error_message = None
+                        if result and not result.success:
+                            error_message = str(getattr(result, "error", "") or "") or None
+                        elif result is None:
+                            error_message = "no_result"
+                        search_output = {
+                            "query": outcome["query"],
+                            "plan_task_id": outcome.get("plan_task_id"),
+                            "gap_followup": outcome.get("gap_followup", False),
+                            "cache_new": outcome.get("cache_new", 0),
+                            "success": bool(result and result.success),
+                        }
+                        if result and result.success:
+                            search_output["entities_extracted"] = result.data.get(
+                                "entities_extracted", 0
+                            )
+                        search_step = StepResult(
+                            step_id=f"iteration-{iteration + 1}-search-{outcome['index']}",
+                            step_type="search",
+                            status=search_status,
+                            started_at=outcome.get("started_at", time.time()),
+                            completed_at=outcome.get("completed_at", time.time()),
+                            output=search_output,
+                            error=error_message,
+                            plan_task_id=outcome.get("plan_task_id"),
+                        )
+                        agent_state.completed_steps.append(search_step)
+                        agent_state.touch()
+                        session_store.save_research_state(agent_state)
 
                         if result:
                             await self.web_search_agent.update_memory_from_result(
@@ -453,10 +838,76 @@ class IterativeOrchestrator:
                             self.web_search_agent.get_memory(),
                         )
 
+                triage_completed_at = time.time()
+                revision_appended = list(agent_state.metadata.get("last_revision_appended_queries") or [])
+                triage_step = StepResult(
+                    step_id=f"iteration-{iteration + 1}-triage",
+                    step_type="triage",
+                    status="completed",
+                    started_at=triage_step_started,
+                    completed_at=triage_completed_at,
+                    output={
+                        "planned_queries": search_prepared_total,
+                        "executed_queries": executed_queries,
+                        "gap_followups_added": gap_followups_count,
+                        "duplicates_skipped": duplicates_skipped,
+                        "revision_appended_queries": revision_appended,
+                    },
+                )
+                agent_state.completed_steps.append(triage_step)
+
+                extract_status = "completed" if executed_queries > 0 else "skipped"
+                extract_step = StepResult(
+                    step_id=f"iteration-{iteration + 1}-extract",
+                    step_type="extract",
+                    status=extract_status,
+                    started_at=triage_step_started,
+                    completed_at=time.time(),
+                    output={
+                        "total_entities_extracted": total_entities_extracted,
+                        "successful_searches": successful_searches,
+                        "executed_queries": executed_queries,
+                    },
+                )
+                agent_state.completed_steps.append(extract_step)
+
+                write_started_at = time.time()
+                post_graph_summary, post_gap_suggestions, post_graph_summary_data = self._summarize_graph(active_graph_id)
+                nodes_added = max(
+                    0,
+                    post_graph_summary_data.get("total_nodes", 0) - pre_graph_counts.get("nodes", 0),
+                )
+                edges_added = max(
+                    0,
+                    post_graph_summary_data.get("total_edges", 0) - pre_graph_counts.get("edges", 0),
+                )
+                graph_summary = post_graph_summary
+                gap_suggestions = post_gap_suggestions
+                graph_summary_data = post_graph_summary_data
+                write_status = "completed" if (nodes_added or edges_added or cache_new_entries) else "noop"
+                write_step = StepResult(
+                    step_id=f"iteration-{iteration + 1}-write",
+                    step_type="write",
+                    status=write_status,
+                    started_at=write_started_at,
+                    completed_at=time.time(),
+                    output={
+                        "nodes_added": nodes_added,
+                        "edges_added": edges_added,
+                        "cache_new_entries": cache_new_entries,
+                    },
+                )
+                agent_state.completed_steps.append(write_step)
+                agent_state.metadata.pop("pre_graph_counts", None)
+
+            goal_update_summary: Optional[Dict[str, Any]] = None
+            reconcile_started_at = time.time()
+            iteration_findings_text = ""
             if iteration_findings:
                 iteration_findings_text = "\n\n".join(
                     finding for finding in iteration_findings if finding
                 )
+                reconcile_started_at = time.time()
                 goal_update_summary = await self._refine_goal_ledger(
                     goal_state,
                     iteration,
@@ -471,13 +922,69 @@ class IterativeOrchestrator:
                         iteration=iteration + 1,
                         **goal_update_summary,
                         goal_state=self._goal_state_snapshot(goal_state),
+                        step_type="goal",
                     )
+
+            reconcile_completed_at = time.time()
+            reconcile_status = "completed" if goal_update_summary else "skipped"
+            reconcile_step = StepResult(
+                step_id=f"iteration-{iteration + 1}-reconcile",
+                step_type="reconcile",
+                status=reconcile_status,
+                started_at=reconcile_started_at,
+                completed_at=reconcile_completed_at,
+                output={
+                    "goal_updates": goal_update_summary or {},
+                    "findings_processed": len(iteration_findings),
+                },
+            )
+            agent_state.completed_steps.append(reconcile_step)
 
             # Phase 3: Verification (Gemini Thinking Mode)
             logger.info(f"Iteration {iteration + 1}: Verification phase")
-            assessment = await self._assess_completeness(
-                user_query, session_id, all_search_results, graph_summary
+            trimmed_graph_summary = self._truncate_text(
+                graph_summary, limit=self.verification_max_graph_chars
             )
+            delta_parts: List[str] = []
+            if iteration_findings_text:
+                delta_parts.append(
+                    self._truncate_text(
+                        iteration_findings_text, limit=self.verification_max_delta_chars
+                    )
+                )
+            if appended_revision_queries:
+                delta_parts.append(
+                    "Critic follow-up queries appended:\n- "
+                    + "\n- ".join(appended_revision_queries[:8])
+                )
+            delta_summary = "\n\n".join(part.strip() for part in delta_parts if part).strip()
+            search_digest = self._build_search_digest(
+                all_search_results, max_items=self.verification_max_search_digest
+            )
+            skip_verification = (
+                self.verification_skip_if_no_delta
+                and iteration > 0
+                and not delta_summary
+                and last_assessment is not None
+                and last_assessment.get("recommendation") == "sufficient"
+                and completeness_scores
+                and completeness_scores[-1] >= self.completeness_threshold
+            )
+            if skip_verification:
+                assessment = copy.deepcopy(last_assessment or {})
+                assessment.setdefault("skipped", True)
+                assessment.setdefault("skip_reason", "no_significant_changes")
+            else:
+                assessment = await self._assess_completeness(
+                    user_query,
+                    session_id,
+                    search_results=search_digest,
+                    graph_summary=trimmed_graph_summary,
+                    delta_summary=delta_summary,
+                    previous_assessment=last_assessment,
+                    iteration=iteration + 1,
+                    search_result_count=len(all_search_results),
+                )
 
             completeness_score = assessment.get("completeness_score", 0.0)
             completeness_scores.append(completeness_score)
@@ -490,21 +997,97 @@ class IterativeOrchestrator:
                 recommendation=assessment.get("recommendation", "unknown"),
                 covered_aspects=assessment.get("covered_aspects", []),
                 missing_aspects=assessment.get("missing_aspects", []),
+                assessment=assessment,
                 metrics={
                     "graph_total_nodes": graph_summary_data.get("total_nodes", 0),
                     "graph_total_edges": graph_summary_data.get("total_edges", 0),
                     "gap_followups": gap_followups_count,
                     "duplicates_skipped": duplicates_skipped,
                     "cache_new_entries": cache_new_entries,
+                    "verification_skipped": bool(assessment.get("skipped")),
                 },
+                step_type="critic",
             )
+            last_assessment = copy.deepcopy(assessment)
 
             # Decide: iterate or complete?
             goals_complete = self._are_goals_complete(goal_state)
             meets_threshold = completeness_score >= self.completeness_threshold
             recommendation = assessment.get("recommendation")
             allow_recommendation = recommendation == "sufficient" and meets_threshold
+            alignment_score = assessment.get("alignment_score")
+            novelty_score = assessment.get("novelty_score")
+            refocus_recs = assessment.get("refocus_recommendations") or []
+            follow_up_queries = assessment.get("follow_up_queries") or []
+            gating_reasons: List[str] = []
+            if alignment_score is not None and alignment_score < self.alignment_threshold:
+                gating_reasons.append(
+                    f"alignment {alignment_score:.2f} below threshold {self.alignment_threshold:.2f}"
+                )
+            if novelty_score is not None and novelty_score < self.novelty_threshold:
+                gating_reasons.append(
+                    f"novelty {novelty_score:.2f} below threshold {self.novelty_threshold:.2f}"
+                )
+            if recommendation == "continue":
+                gating_reasons.append("critic recommends continuation")
+            if refocus_recs:
+                gating_reasons.append("critic provided refocus recommendations")
+
+            pending_plan_revision_wait = False
+            needs_plan_revision = bool(gating_reasons)
+            agent_state.metadata["needs_plan_revision"] = needs_plan_revision
+            if agent_state.metadata.get("plan_history"):
+                agent_state.metadata["plan_history"][-1]["plan_tasks"] = plan_task_dicts
+            if needs_plan_revision:
+                revision_payload = {
+                    "iteration": iteration + 1,
+                    "reasons": gating_reasons,
+                    "alignment_score": alignment_score,
+                    "novelty_score": novelty_score,
+                    "refocus": refocus_recs,
+                    "follow_up_queries": follow_up_queries,
+                }
+                self._enqueue_plan_revision(agent_state, revision_payload)
+                revision_id = revision_payload.get("revision_id")
+                agent_state.metadata.setdefault("plan_revision_events", []).append(
+                    {
+                        "iteration": iteration + 1,
+                        "reasons": gating_reasons,
+                        "alignment_score": alignment_score,
+                        "novelty_score": novelty_score,
+                        "refocus": refocus_recs,
+                        "follow_up_queries": follow_up_queries,
+                        "revision_id": revision_id,
+                    }
+                )
+                if agent_state.metadata.get("plan_history"):
+                    agent_state.metadata["plan_history"][-1]["plan_revision"] = {
+                        "reasons": gating_reasons,
+                        "refocus": refocus_recs,
+                    }
+                for task in plan_tasks:
+                    task.status = "needs_revision"
+                pending_plan_revision_wait = True
+                yield telemetry(
+                    "gating",
+                    "plan_revision",
+                    iteration=iteration + 1,
+                    step_type="gating",
+                    reasons=gating_reasons,
+                    alignment_score=alignment_score,
+                    novelty_score=novelty_score,
+                    refocus=refocus_recs,
+                    follow_up_queries=follow_up_queries,
+                    assessment=assessment,
+                    plan_tasks=plan_task_dicts,
+                    revision_id=revision_id,
+                )
+            else:
+                pending_plan_revision_wait = False
+
             allow_termination = meets_threshold or allow_recommendation
+            if needs_plan_revision:
+                allow_termination = False
             auto_completed = []
             if meets_threshold and not goals_complete:
                 auto_completed = self._auto_complete_goals(goal_state, iteration)
@@ -515,6 +1098,7 @@ class IterativeOrchestrator:
                         iteration=iteration + 1,
                         completed_goal_ids=auto_completed,
                         goal_state=self._goal_state_snapshot(goal_state),
+                        step_type="goal",
                     )
                 goals_complete = self._are_goals_complete(goal_state)
             forced_stop = iteration >= effective_hard - 1
@@ -527,6 +1111,71 @@ class IterativeOrchestrator:
             elif forced_stop:
                 termination_reason = termination_reason or "max_iterations_hard"
 
+            step_record.status = "completed"
+            step_record.completed_at = time.time()
+            step_record.output = {
+                "completeness_score": completeness_score,
+                "gap_followups": gap_followups_count,
+                "duplicates_skipped": duplicates_skipped,
+                "cache_new_entries": cache_new_entries,
+                "recommendation": assessment.get("recommendation"),
+                "goals_complete": goals_complete,
+                "meets_threshold": meets_threshold,
+                "assessment": assessment,
+            }
+            agent_state.completed_steps.append(step_record)
+            agent_state.in_progress_step = None
+            agent_state.pending_steps = []
+            for task in agent_state.plan:
+                if needs_plan_revision and task.status == "needs_revision":
+                    continue
+                task.status = "completed"
+            agent_state.metadata["goal_ledger"] = self._goal_state_snapshot(goal_state)
+            agent_state.metadata["last_iteration"] = {
+                "iteration": iteration + 1,
+                "duration_ms": int((time.perf_counter() - iteration_start) * 1000),
+                "completeness_score": completeness_score,
+                "gap_followups": gap_followups_count,
+                "duplicates_skipped": duplicates_skipped,
+                "cache_new_entries": cache_new_entries,
+                "recommendation": assessment.get("recommendation"),
+                "goals_complete": goals_complete,
+                "pending_goals": self._pending_goal_ids(goal_state),
+                "soft_limit_reached": soft_limit_reached,
+            }
+            if agent_state.metadata.get("timeline"):
+                agent_state.metadata["timeline"][-1]["status"] = "completed"
+                agent_state.metadata["timeline"][-1]["completed_at"] = step_record.completed_at
+                agent_state.metadata["timeline"][-1]["completeness_score"] = completeness_score
+            budget.register_step()
+            agent_state.touch()
+            session_store.save_research_state(agent_state)
+
+            if pending_plan_revision_wait:
+                agent_state.status = "needs_plan_revision"
+                agent_state.touch()
+                session_store.save_research_state(agent_state)
+                pause_requested = False
+                if job_control:
+                    pause_requested = job_control.request_pause()
+                yield telemetry(
+                    "gating",
+                    "awaiting_resume",
+                    iteration=iteration + 1,
+                    step_type="gating",
+                    reasons=gating_reasons,
+                    alignment_score=alignment_score,
+                    novelty_score=novelty_score,
+                )
+                _control_notify_status(job_control, "plan_revision_required")
+                await _control_wait_for_resume(job_control)
+                if job_control and pause_requested and not job_control.finished:
+                    _control_notify_status(job_control, "plan_revision_resumed")
+                agent_state.status = "running"
+                agent_state.touch()
+                session_store.save_research_state(agent_state)
+                _control_notify_status(job_control, "running")
+
             iteration += 1
 
             yield telemetry(
@@ -535,6 +1184,10 @@ class IterativeOrchestrator:
                 iteration=iteration,
                 duration_ms=int((time.perf_counter() - iteration_start) * 1000),
                 kg_complete=kg_complete,
+                goal_state=self._goal_state_snapshot(goal_state),
+                graph_summary=graph_summary_data,
+                assessment=assessment,
+                step_type="iteration",
                 metrics={
                     "gap_followups": gap_followups_count,
                     "duplicates_skipped": duplicates_skipped,
@@ -559,8 +1212,41 @@ class IterativeOrchestrator:
                 status="complete" if kg_complete else "continue"
             ).observe(iteration_duration)
 
+        if termination_reason == "cancelled":
+            final_summary = {
+                "termination_reason": "cancelled",
+                "iterations": iteration,
+                "completeness_scores": completeness_scores,
+                "metrics": overall_metrics,
+                "goal_state": self._goal_state_snapshot(goal_state),
+                "graph_id": active_graph_id,
+                "budget": budget.to_dict() if budget else None,
+            }
+            agent_state.metadata["finalization"] = final_summary
+            agent_state.status = "cancelled"
+            agent_state.touch()
+            session_store.save_research_state(agent_state)
+            _control_notify_status(job_control, "cancelled")
+            yield telemetry(
+                "iterative_orchestration",
+                "cancelled",
+                iterations=iteration,
+                termination_reason="cancelled",
+            )
+            yield {
+                "event": "message.complete",
+                "data": {
+                    "session_id": session_id,
+                    "content": "Research run cancelled before completion.",
+                    "events": events,
+                    "conversation": messages,
+                    "metadata": final_summary,
+                },
+            }
+            return
+
         # Generate final response
-        yield telemetry("response_generation", "start")
+        yield telemetry("response_generation", "start", step_type="synthesis")
 
         # Prepare context from all searches
         context = "\n\n".join(all_search_results[:10])  # Top 10 results
@@ -588,6 +1274,7 @@ class IterativeOrchestrator:
             completeness_scores=completeness_scores,
             final_score=completeness_scores[-1] if completeness_scores else 0.0,
             metrics=overall_metrics,
+            step_type="synthesis",
         )
 
         final_reason = termination_reason
@@ -604,7 +1291,27 @@ class IterativeOrchestrator:
             "complete",
             iterations=iteration,
             termination_reason=final_reason,
+            step_type="iteration",
         )
+
+        final_summary = {
+            "termination_reason": final_reason,
+            "iterations": iteration,
+            "completeness_scores": completeness_scores,
+            "metrics": overall_metrics,
+            "goal_state": self._goal_state_snapshot(goal_state),
+            "graph_id": active_graph_id,
+            "budget": budget.to_dict() if budget else None,
+        }
+        agent_state.metadata["finalization"] = final_summary
+        agent_state.status = (
+            "completed"
+            if final_reason in {"threshold_met", "planner_threshold_met", "goals_completed"}
+            else final_reason
+        )
+        agent_state.touch()
+        session_store.save_research_state(agent_state)
+        _control_notify_status(job_control, agent_state.status)
 
         # Build conversation log
         conversation_log = messages + [{"role": "assistant", "content": answer}]
@@ -626,6 +1333,7 @@ class IterativeOrchestrator:
                     "termination_reason": final_reason,
                     "applied_max_iterations": effective_max,
                     "applied_max_iterations_hard": effective_hard,
+                    "agent_state": agent_state.to_dict(),
                 },
             },
         }
@@ -901,6 +1609,252 @@ Return ONLY valid JSON:
             return trimmed
         return trimmed[:limit] + " … (truncated)"
 
+    def _build_search_digest(
+        self,
+        search_results: List[str],
+        max_items: int = 3,
+        item_char_limit: int = 400,
+    ) -> str:
+        if not search_results or max_items <= 0:
+            return ""
+        selected = search_results[-max_items:]
+        lines = []
+        for idx, excerpt in enumerate(selected, start=1):
+            snippet = self._truncate_text(excerpt or "", limit=item_char_limit)
+            if snippet:
+                lines.append(f"{idx}. {snippet}")
+        return "\n".join(lines)
+
+    def _summarize_previous_assessment(self, assessment: Optional[Dict[str, Any]]) -> str:
+        if not assessment:
+            return ""
+        lines = ["**Previous Assessment Snapshot:**"]
+        if "completeness_score" in assessment:
+            lines.append(f"- Completeness: {float(assessment['completeness_score']):.2f}")
+        recommendation = assessment.get("recommendation")
+        if recommendation:
+            lines.append(f"- Recommendation: {recommendation}")
+        covered = assessment.get("covered_aspects") or []
+        missing = assessment.get("missing_aspects") or []
+        if covered:
+            lines.append(f"- Covered: {', '.join(map(str, covered[:3]))}")
+        if missing:
+            lines.append(f"- Missing: {', '.join(map(str, missing[:3]))}")
+        alignment = assessment.get("alignment_score")
+        novelty = assessment.get("novelty_score")
+        if alignment is not None or novelty is not None:
+            score_line = []
+            if alignment is not None:
+                score_line.append(f"alignment {alignment:.2f}")
+            if novelty is not None:
+                score_line.append(f"novelty {novelty:.2f}")
+            if score_line:
+                lines.append("- Scores: " + ", ".join(score_line))
+        return "\n".join(lines)
+
+    def _convert_plan_to_tasks(self, plan: Dict[str, Any], iteration: int) -> Tuple[List[PlanTask], Dict[int, str]]:
+        tasks: List[PlanTask] = []
+        mapping: Dict[int, str] = {}
+        search_queries = plan.get("search_queries") or []
+        if isinstance(search_queries, list):
+            for index, item in enumerate(search_queries, start=1):
+                if isinstance(item, dict):
+                    query_text = item.get("query")
+                    if not query_text:
+                        continue
+                    acceptance = []
+                    criteria = item.get("acceptance_criteria")
+                    if isinstance(criteria, list):
+                        acceptance = [str(entry) for entry in criteria if entry]
+                    description = query_text
+                    if item.get("focus"):
+                        description = f"{query_text} (focus: {item.get('focus')})"
+                    coverage_target = item.get("coverage_target")
+                    priority = item.get("priority")
+                    risks = item.get("risks")
+                    risk_text = None
+                    if isinstance(risks, list):
+                        risk_text = ", ".join(str(r) for r in risks if r)
+                    elif isinstance(risks, str):
+                        risk_text = risks
+                    tasks.append(
+                        PlanTask(
+                            id=f"iter-{iteration + 1}-task-{index}",
+                            task_type="search",
+                            description=description,
+                            acceptance_criteria=acceptance,
+                            status="in_progress",
+                            rationale=item.get("rationale"),
+                            coverage_target=float(coverage_target) if coverage_target is not None else None,
+                            priority=float(priority) if priority is not None else None,
+                            risk=risk_text,
+                        )
+                    )
+                    mapping[index - 1] = tasks[-1].id
+                elif isinstance(item, str):
+                    tasks.append(
+                        PlanTask(
+                            id=f"iter-{iteration + 1}-task-{index}",
+                            task_type="search",
+                            description=item,
+                            acceptance_criteria=[],
+                            status="in_progress",
+                            coverage_target=None,
+                            priority=None,
+                            risk=None,
+                        )
+                    )
+                    mapping[index - 1] = tasks[-1].id
+        if not tasks and plan.get("analysis"):
+            tasks.append(
+                PlanTask(
+                    id=f"iter-{iteration + 1}-analysis",
+                    task_type="search",
+                    description="Assess query coverage and remaining gaps",
+                    acceptance_criteria=[],
+                    status="in_progress",
+                    rationale=plan.get("analysis"),
+                    coverage_target=None,
+                    priority=None,
+                    risk=None,
+                )
+            )
+        return tasks, mapping
+
+    def _enqueue_plan_revision(
+        self,
+        agent_state: AgentState,
+        revision_entry: Dict[str, Any],
+    ) -> None:
+        revision_id = revision_entry.setdefault("revision_id", f"rev-{uuid.uuid4().hex[:8]}")
+        revision_entry.setdefault("timestamp", time.time())
+        queue: List[Dict[str, Any]] = list(agent_state.metadata.get("plan_revision_queue") or [])
+        queue.append(dict(revision_entry))
+        agent_state.metadata["plan_revision_queue"] = queue
+
+        history: List[Dict[str, Any]] = list(agent_state.metadata.get("plan_revision_history") or [])
+        history.append({**revision_entry, "status": "queued"})
+        agent_state.metadata["plan_revision_history"] = history
+        agent_state.metadata["needs_plan_revision"] = True
+
+    @staticmethod
+    def _peek_plan_revision(agent_state: AgentState) -> Optional[Dict[str, Any]]:
+        queue = agent_state.metadata.get("plan_revision_queue")
+        if not queue:
+            return None
+        if isinstance(queue, list) and queue:
+            # Return shallow copy so callers can mutate without affecting queue
+            return dict(queue[0])
+        return None
+
+    def _mark_revision_applied(
+        self,
+        agent_state: AgentState,
+        revision_entry: Dict[str, Any],
+        iteration: int,
+        appended_queries: List[str],
+    ) -> None:
+        revision_id = revision_entry.get("revision_id")
+        queue = [
+            item for item in (agent_state.metadata.get("plan_revision_queue") or [])
+            if item.get("revision_id") != revision_id
+        ]
+        agent_state.metadata["plan_revision_queue"] = queue
+        agent_state.metadata["needs_plan_revision"] = bool(queue)
+
+        history = agent_state.metadata.get("plan_revision_history") or []
+        for record in history:
+            if record.get("revision_id") == revision_id:
+                record["status"] = "applied"
+                record["applied_iteration"] = iteration + 1
+                record["appended_queries"] = appended_queries
+                break
+        agent_state.metadata["plan_revision_history"] = history
+        agent_state.metadata.setdefault("plan_revision_applied", []).append(
+            {
+                **revision_entry,
+                "status": "applied",
+                "applied_iteration": iteration + 1,
+                "appended_queries": appended_queries,
+            }
+        )
+
+    @staticmethod
+    def _apply_revision_directives(plan: Dict[str, Any], revision_entry: Dict[str, Any]) -> List[str]:
+        appended: List[str] = []
+        if not revision_entry:
+            return appended
+
+        follow_ups = [
+            item.strip()
+            for item in (revision_entry.get("follow_up_queries") or [])
+            if isinstance(item, str) and item.strip()
+        ]
+        if not follow_ups:
+            plan.setdefault("revision_reasons", revision_entry.get("reasons") or [])
+            plan.setdefault("refocus_actions", revision_entry.get("refocus") or [])
+            return appended
+
+        plan.setdefault("search_queries", [])
+        existing_queries: Set[str] = set()
+        for entry in plan["search_queries"]:
+            if isinstance(entry, dict):
+                query_text = entry.get("query")
+            else:
+                query_text = entry
+            if isinstance(query_text, str):
+                existing_queries.add(query_text.strip().lower())
+
+        for follow_up in follow_ups:
+            key = follow_up.lower()
+            if key in existing_queries:
+                continue
+            existing_queries.add(key)
+            rationale = "Critic follow-up to address plan revision"
+            description = revision_entry.get("refocus") or revision_entry.get("reasons") or []
+            if description:
+                rationale = f"{rationale}: {description[0]}"
+            plan["search_queries"].append(
+                {
+                    "query": follow_up,
+                    "rationale": rationale,
+                    "origin": "critic_follow_up",
+                    "expected_value": 0.65,
+                    "priority": 0.8,
+                    "acceptance_criteria": ["Satisfy critic follow-up guidance"],
+                }
+            )
+            appended.append(follow_up)
+
+        plan.setdefault("revision_reasons", revision_entry.get("reasons") or [])
+        plan.setdefault("refocus_actions", revision_entry.get("refocus") or [])
+        return appended
+
+    def _build_revision_tasks(
+        self,
+        revision_entry: Dict[str, Any],
+        iteration: int,
+        start_index: int,
+    ) -> List[PlanTask]:
+        tasks: List[PlanTask] = []
+        refocus_items = [
+            item.strip()
+            for item in (revision_entry.get("refocus") or [])
+            if isinstance(item, str) and item.strip()
+        ]
+        for offset, note in enumerate(refocus_items, start=1):
+            tasks.append(
+                PlanTask(
+                    id=f"iter-{iteration + 1}-refocus-{start_index + offset}",
+                    task_type="triage",
+                    description=f"Refocus: {note}",
+                    acceptance_criteria=[],
+                    status="pending",
+                    rationale="Critic refocus recommendation",
+                )
+            )
+        return tasks
+
     async def _refine_goal_ledger(
         self,
         goal_state: Dict[str, Any],
@@ -1086,8 +2040,10 @@ Return ONLY valid JSON:
                     "search",
                     "gap_followup_added",
                     iteration=iteration + 1,
+                    step_type="search",
                     query=query[:180],
                     reason=suggestion.get("reason", "gap"),
+                    plan_task_id=None,
                 )
             )
             if added >= self.max_gap_suggestions:
@@ -1507,6 +2463,7 @@ Return ONLY valid JSON:
         graph_summary: str,
         gap_suggestions: List[Dict[str, Any]],
         goal_state: Dict[str, Any],
+        revision_directives: Optional[Dict[str, Any]] = None,
     ) -> Dict:
         """Use Gemini thinking mode to plan search strategy.
 
@@ -1517,6 +2474,7 @@ Return ONLY valid JSON:
             previous_results: Search results from previous iterations
             graph_summary: Textual summary of current KG state
             gap_suggestions: Auto-generated follow-up suggestions based on KG gaps
+            revision_directives: Optional gating context requiring plan revision
 
         Returns:
             Dictionary with planning decisions
@@ -1526,6 +2484,44 @@ Return ONLY valid JSON:
             f"- {suggestion.get('description', suggestion.get('reason', 'gap'))}: {suggestion.get('query', '')}"
             for suggestion in gap_suggestions[: self.max_gap_suggestions]
         ) or "- None identified"
+
+        revision_lines: List[str] = []
+        if revision_directives:
+            reasons = [
+                reason for reason in revision_directives.get("reasons", [])
+                if isinstance(reason, str) and reason.strip()
+            ]
+            if reasons:
+                revision_lines.append("Reasons to revise plan:")
+                revision_lines.extend(f"- {reason}" for reason in reasons)
+            refocus = [
+                note for note in revision_directives.get("refocus", [])
+                if isinstance(note, str) and note.strip()
+            ]
+            if refocus:
+                revision_lines.append("Refocus recommendations:")
+                revision_lines.extend(f"- {note}" for note in refocus)
+            follow_ups = [
+                item for item in revision_directives.get("follow_up_queries", [])
+                if isinstance(item, str) and item.strip()
+            ]
+            if follow_ups:
+                revision_lines.append("Critic follow-up queries to incorporate:")
+                revision_lines.extend(f"- {item}" for item in follow_ups)
+            alignment_score = revision_directives.get("alignment_score")
+            novelty_score = revision_directives.get("novelty_score")
+            if alignment_score is not None or novelty_score is not None:
+                revision_lines.append(
+                    "Latest critic scores:"
+                )
+                if alignment_score is not None:
+                    revision_lines.append(f"- alignment_score: {alignment_score:.2f}")
+                if novelty_score is not None:
+                    revision_lines.append(f"- novelty_score: {novelty_score:.2f}")
+
+        revision_block = ""
+        if revision_lines:
+            revision_block = "\n**Plan Revision Signals:**\n" + "\n".join(revision_lines)
 
         planning_prompt = f"""You are a master research orchestrator planning comprehensive knowledge graph construction.
 
@@ -1546,6 +2542,7 @@ Return ONLY valid JSON:
 
 **Auto-Generated Gap Suggestions:**
 {gap_lines}
+{revision_block}
 
 **Your Task:**
 Analyze what information is still needed and plan 3-5 specific search queries that will fill knowledge gaps WITHOUT duplicating existing sources. Prioritize active goals from the ledger and note which goal each query supports. Pay special attention to the graph summary and gap suggestions above.
@@ -1562,7 +2559,16 @@ Respond with ONLY a JSON object:
   "gaps": ["gap1", "gap2"],
   "goal_focus": ["G1", "G2"],
   "search_queries": [
-    {{"query": "specific search query", "rationale": "why this search", "expected_value": 0.8, "goal_id": "G1"}}
+    {{
+      "query": "specific search query",
+      "rationale": "why this search",
+      "goal_id": "G1",
+      "expected_value": 0.8,
+      "acceptance_criteria": ["specific fact to verify", "source quality requirement"],
+      "coverage_target": 0.75,
+      "priority": 0.9,
+      "risks": ["potential duplication", "limited sources"]
+    }}
   ],
   "termination_recommendation": false
 }}"""
@@ -1580,7 +2586,15 @@ Respond with ONLY a JSON object:
             "analysis": "Using fallback plan",
             "gaps": ["general information"],
              "goal_focus": [goal_state.get("goals", [{}])[0].get("id", "G1")] if goal_state.get("goals") else [],
-            "search_queries": [{"query": query, "rationale": "primary query", "expected_value": 1.0}],
+            "search_queries": [{
+                "query": query,
+                "rationale": "primary query",
+                "expected_value": 1.0,
+                "acceptance_criteria": ["Confirm key facts", "Identify authoritative sources"],
+                "coverage_target": 0.75,
+                "priority": 0.9,
+                "risks": ["fallback plan used"],
+            }],
             "termination_recommendation": False,
         }
 
@@ -1588,30 +2602,64 @@ Respond with ONLY a JSON object:
         self,
         query: str,
         session_id: str,
-        search_results: List[str],
+        search_results: str,
         graph_summary: str,
+        *,
+        delta_summary: str = "",
+        previous_assessment: Optional[Dict[str, Any]] = None,
+        iteration: int = 0,
+        search_result_count: int = 0,
     ) -> Dict:
         """Use Gemini thinking mode to assess KG completeness.
 
         Args:
-            query: Original user query
-            session_id: Session identifier
-            search_results: All search results collected
+            query: Original user query.
+            session_id: Session identifier (unused, reserved for future personalization).
+            search_results: Condensed digest of recent search findings.
+            graph_summary: Truncated knowledge graph snapshot.
+            delta_summary: Summary of new findings in the current iteration.
+            previous_assessment: Prior assessment dictionary (if available).
+            iteration: 1-based iteration index.
+            search_result_count: Total search result snippets considered so far.
 
         Returns:
-            Dictionary with assessment
+            Dictionary with assessment metrics and recommendations.
         """
+
+        graph_section = graph_summary.strip() or "(no graph snapshot available)"
+        delta_section = delta_summary.strip() or "No substantial new findings this iteration."
+        if len(delta_section) > self.verification_max_delta_chars:
+            delta_section = (
+                delta_section[: self.verification_max_delta_chars] + " … (truncated)"
+            )
+        search_section = search_results.strip() or "(no recent search snippets)"
+        previous_section = self._summarize_previous_assessment(previous_assessment)
+        search_count_line = (
+            f"{search_result_count} search result snippet(s) reviewed so far."
+            if search_result_count
+            else "No external search snippets recorded yet."
+        )
 
         verification_prompt = f"""Assess the comprehensiveness of the knowledge graph for answering the user's query.
 
+You are a critical reviewer checking whether the current knowledge graph is sufficient to answer the user's question.
+
+**Iteration:** {iteration}
 **User Query:** {query}
 
-**Knowledge Graph Summary:**
-{graph_summary}
+**Condensed Graph Overview (truncated):**
+{graph_section}
 
-**Sources Consulted:** {len(search_results)} search results
+**New Findings This Iteration:**
+{delta_section}
 
-**Your Task:**
+**Recent Search Highlights (latest {self.verification_max_search_digest} entries):**
+{search_section}
+
+{search_count_line}
+
+{previous_section}
+
 Rate completeness on a scale of 0.0 (no information) to 1.0 (comprehensive).
 
 **Criteria:**
@@ -1621,13 +2669,18 @@ Rate completeness on a scale of 0.0 (no information) to 1.0 (comprehensive).
 - 0.4: Partial information, many gaps
 - 0.2: Minimal information
 
-Respond with ONLY a JSON object:
+Return ONLY a JSON object:
 {{
   "completeness_score": 0.0,
+  "alignment_score": 0.0,
+  "novelty_score": 0.0,
   "covered_aspects": ["aspect1", "aspect2"],
   "missing_aspects": ["aspect3"],
   "recommendation": "continue" | "sufficient",
-  "reasoning": "Detailed explanation"
+  "reasoning": "Detailed explanation",
+  "refocus_recommendations": ["Revise plan item G2"],
+  "follow_up_queries": ["targeted query example"],
+  "confidence": 0.0
 }}"""
 
         try:
@@ -1643,10 +2696,15 @@ Respond with ONLY a JSON object:
         # Fallback assessment
         return {
             "completeness_score": 0.7,
+            "alignment_score": 0.7,
+            "novelty_score": 0.5,
             "covered_aspects": ["basic information"],
             "missing_aspects": [],
             "recommendation": "sufficient",
             "reasoning": "Fallback assessment",
+            "refocus_recommendations": [],
+            "follow_up_queries": [],
+            "confidence": 0.5,
         }
 
     def _build_final_response_prompt(

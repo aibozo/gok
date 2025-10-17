@@ -38,6 +38,18 @@ const elements = {
   collapseSidebar: document.getElementById('collapseSidebar'),
   layoutToggle: document.getElementById('layoutToggle'),
   sidebar: document.querySelector('.sidebar'),
+  researchPanel: document.getElementById('researchPanel'),
+  researchStatus: document.getElementById('researchStatus'),
+  researchTimeline: document.getElementById('researchTimeline'),
+  researchGating: document.getElementById('researchGating'),
+  researchGatingBadge: document.getElementById('researchGatingBadge'),
+  researchGatingMessage: document.getElementById('researchGatingMessage'),
+  researchGatingList: document.getElementById('researchGatingList'),
+  researchGatingFollowups: document.getElementById('researchGatingFollowups'),
+  startResearch: document.getElementById('startResearch'),
+  pauseResearch: document.getElementById('pauseResearch'),
+  resumeResearch: document.getElementById('resumeResearch'),
+  cancelResearch: document.getElementById('cancelResearch'),
 };
 
 const GRAPH_HIGHLIGHT_MS = 15000;
@@ -90,6 +102,16 @@ const state = {
   sessionSidebarStates: new Map(),
   layoutMode: 'balanced',
   sessionLayoutModes: new Map(),
+  research: {
+    jobId: null,
+    status: 'idle',
+    statusMessage: 'No active research run.',
+    timeline: [],
+    snapshot: null,
+    pendingRevision: null,
+    lastRevisionApplied: null,
+  },
+  researchEventSource: null,
 };
 
 function normalizeLayoutMode(value) {
@@ -119,6 +141,45 @@ function describeTerminationReason(reason, ledger) {
           : 'Stopped at iteration limit.';
     default:
       return '';
+  }
+}
+
+function hydrateRevisionState(metadata) {
+  const meta = metadata && typeof metadata === 'object' ? metadata : null;
+  if (!meta) {
+    state.research.pendingRevision = null;
+    state.research.lastRevisionApplied = null;
+    return;
+  }
+  const revisionEvents = Array.isArray(meta.plan_revision_events) ? meta.plan_revision_events : [];
+  if (meta.needs_plan_revision && revisionEvents.length) {
+    const lastEvent = revisionEvents[revisionEvents.length - 1] || {};
+    state.research.pendingRevision = {
+      revisionId: lastEvent.revision_id || lastEvent.revisionId || `rev-${lastEvent.iteration || Date.now()}`,
+      reasons: Array.isArray(lastEvent.reasons) ? lastEvent.reasons : [],
+      refocus: Array.isArray(lastEvent.refocus) ? lastEvent.refocus : [],
+      followUps: Array.isArray(lastEvent.follow_up_queries) ? lastEvent.follow_up_queries : [],
+      alignmentScore: Number.isFinite(lastEvent.alignment_score) ? lastEvent.alignment_score : null,
+      noveltyScore: Number.isFinite(lastEvent.novelty_score) ? lastEvent.novelty_score : null,
+      status: 'pending',
+      timestamp: new Date().toISOString(),
+    };
+  } else {
+    state.research.pendingRevision = null;
+  }
+
+  const appliedHistory = Array.isArray(meta.plan_revision_applied) ? meta.plan_revision_applied : [];
+  if (appliedHistory.length) {
+    const lastApplied = appliedHistory[appliedHistory.length - 1] || {};
+    state.research.lastRevisionApplied = {
+      revisionId: lastApplied.revision_id || lastApplied.revisionId || null,
+      appended: Array.isArray(lastApplied.appended_queries) ? lastApplied.appended_queries : [],
+      reasons: Array.isArray(lastApplied.reasons) ? lastApplied.reasons : [],
+      refocus: Array.isArray(lastApplied.refocus) ? lastApplied.refocus : [],
+      timestamp: new Date().toISOString(),
+    };
+  } else if (!state.research.pendingRevision) {
+    state.research.lastRevisionApplied = null;
   }
 }
 
@@ -152,6 +213,8 @@ async function initialize() {
   renderMetrics();
   renderIterationControl();
   applyLayoutClasses();
+  await refreshResearchState(firstSession.id);
+  renderResearchPanel();
 }
 
 elements.newChat.addEventListener('click', async () => {
@@ -331,6 +394,22 @@ if (elements.sidebar) {
   });
 }
 
+if (elements.startResearch) {
+  elements.startResearch.addEventListener('click', () => startResearchRun());
+}
+
+if (elements.pauseResearch) {
+  elements.pauseResearch.addEventListener('click', () => controlResearchRun('pause'));
+}
+
+if (elements.resumeResearch) {
+  elements.resumeResearch.addEventListener('click', () => controlResearchRun('resume'));
+}
+
+if (elements.cancelResearch) {
+  elements.cancelResearch.addEventListener('click', () => controlResearchRun('cancel'));
+}
+
 function setComposerDisabled(disabled) {
   elements.input.disabled = disabled;
   elements.sendBtn.disabled = disabled;
@@ -444,6 +523,8 @@ async function selectSession(sessionId) {
   await refreshFiles();
   renderMessages();
   await refreshGraphSnapshot();
+  closeResearchEventStream();
+  await refreshResearchState(sessionId);
 }
 
 async function refreshFiles() {
@@ -733,7 +814,613 @@ function renderMetrics() {
     elements.metricsToggle.textContent = state.metrics.detailsOpen ? 'Hide details' : 'Show details';
   }
 
+  renderResearchPanel();
   renderGoalLedger();
+}
+
+function describeResearchStatus(status) {
+  switch (status) {
+    case 'starting':
+      return 'Starting research run…';
+    case 'created':
+      return 'Research job created.';
+    case 'running':
+      return 'Research run in progress.';
+    case 'paused':
+      return 'Research run paused.';
+    case 'pause_requested':
+      return 'Pause requested…';
+    case 'plan_revision_required':
+    case 'needs_plan_revision':
+      return 'Plan revision needed. Review gating guidance and press Resume when ready.';
+    case 'plan_revision_resumed':
+      return 'Resuming after plan revision…';
+    case 'completed':
+      return 'Research run completed.';
+    case 'cancelled':
+      return 'Research run cancelled.';
+    case 'error':
+      return 'Research run encountered an error.';
+    default:
+      return 'No active research run.';
+  }
+}
+
+function pushResearchTimelineEntry(entry) {
+  const timestamp = entry.timestamp || new Date().toISOString();
+  const id = entry.id || `${timestamp}-${Math.random().toString(36).slice(2, 8)}`;
+  const normalized = {
+    id,
+    title: entry.title || 'Update',
+    message: entry.message || '',
+    meta: entry.meta || '',
+    status: entry.status || '',
+    stage: entry.stage || '',
+    timestamp,
+  };
+  state.research.timeline = [normalized, ...state.research.timeline].slice(0, 60);
+  renderResearchPanel();
+}
+
+function setResearchStatus(status, message) {
+  state.research.status = status;
+  state.research.statusMessage = message || describeResearchStatus(status);
+  renderResearchPanel();
+}
+
+function renderResearchPanel() {
+  if (!elements.researchPanel) return;
+  const research = state.research || {};
+  const status = research.status || 'idle';
+  const statusText = research.statusMessage || describeResearchStatus(status);
+  if (elements.researchStatus) {
+    elements.researchStatus.textContent = statusText;
+  }
+
+  const activeStatuses = new Set([
+    'running',
+    'paused',
+    'starting',
+    'pause_requested',
+    'plan_revision_required',
+    'needs_plan_revision',
+    'plan_revision_resumed',
+  ]);
+  const isActive = activeStatuses.has(status);
+  const canPause = status === 'running';
+  const canResume = ['paused', 'plan_revision_required', 'needs_plan_revision', 'pause_requested'].includes(status);
+  const canCancel = ['running', 'paused', 'needs_plan_revision', 'pause_requested', 'plan_revision_required', 'starting', 'plan_revision_resumed'].includes(status);
+
+  if (elements.startResearch) elements.startResearch.disabled = isActive;
+  if (elements.pauseResearch) elements.pauseResearch.disabled = !canPause;
+  if (elements.resumeResearch) elements.resumeResearch.disabled = !canResume;
+  if (elements.cancelResearch) elements.cancelResearch.disabled = !canCancel;
+
+  renderResearchGating();
+
+  if (!elements.researchTimeline) return;
+  elements.researchTimeline.innerHTML = '';
+  if (!Array.isArray(research.timeline) || !research.timeline.length) {
+    const empty = document.createElement('li');
+    empty.className = 'research-empty';
+    empty.textContent = 'Timeline will appear once a run starts.';
+    elements.researchTimeline.appendChild(empty);
+    return;
+  }
+
+  research.timeline.forEach((entry) => {
+    const item = document.createElement('li');
+    item.className = 'research-event';
+    const heading = document.createElement('div');
+    heading.className = 'event-heading';
+    const title = document.createElement('span');
+    title.textContent = entry.title || 'Update';
+    heading.appendChild(title);
+    const time = document.createElement('span');
+    time.textContent = formatTimestamp(entry.timestamp);
+    heading.appendChild(time);
+    item.appendChild(heading);
+
+    if (entry.message) {
+      const message = document.createElement('div');
+      message.className = 'event-message';
+      message.textContent = entry.message;
+      item.appendChild(message);
+    }
+    if (entry.meta) {
+      const meta = document.createElement('div');
+      meta.className = 'event-meta';
+      meta.textContent = entry.meta;
+      item.appendChild(meta);
+    }
+    elements.researchTimeline.appendChild(item);
+  });
+}
+
+function appendGatingSection(listEl, label, values) {
+  if (!listEl || !Array.isArray(values) || !values.length) return;
+  const li = document.createElement('li');
+  const heading = document.createElement('span');
+  heading.className = 'gating-label';
+  heading.textContent = label;
+  const body = document.createElement('div');
+  body.textContent = values.join(' · ');
+  li.appendChild(heading);
+  li.appendChild(body);
+  listEl.appendChild(li);
+}
+
+function renderResearchGating() {
+  const container = elements.researchGating;
+  if (!container) return;
+  const badge = elements.researchGatingBadge;
+  const messageEl = elements.researchGatingMessage;
+  const listEl = elements.researchGatingList;
+  const followupsEl = elements.researchGatingFollowups;
+
+  container.classList.add('hidden');
+  container.classList.remove('is-success', 'is-acknowledged');
+  if (listEl) listEl.innerHTML = '';
+  if (followupsEl) {
+    followupsEl.textContent = '';
+    followupsEl.classList.add('hidden');
+  }
+
+  const research = state.research || {};
+  const pending = research.pendingRevision;
+  const applied = !pending ? research.lastRevisionApplied : null;
+
+  if (pending) {
+    container.classList.remove('hidden');
+    if (pending.status === 'acknowledged') {
+      container.classList.add('is-acknowledged');
+    }
+    if (badge) {
+      badge.textContent = pending.status === 'acknowledged' ? 'Resuming' : 'Revision required';
+    }
+    const scores = [];
+    if (Number.isFinite(pending.alignmentScore)) {
+      scores.push(`alignment ${Math.round(pending.alignmentScore * 100)}%`);
+    }
+    if (Number.isFinite(pending.noveltyScore)) {
+      scores.push(`novelty ${Math.round(pending.noveltyScore * 100)}%`);
+    }
+    const summarySuffix = scores.length ? ` (${scores.join(', ')})` : '';
+    if (messageEl) {
+      messageEl.textContent =
+        pending.status === 'acknowledged'
+          ? `Resume requested. Planner will re-run with critic guidance${summarySuffix}.`
+          : `Critic gating requested a plan revision. Review guidance then press Resume${summarySuffix}.`;
+    }
+    if (listEl) {
+      const reasons = Array.isArray(pending.reasons) ? pending.reasons : [];
+      const refocus = Array.isArray(pending.refocus) ? pending.refocus : [];
+      appendGatingSection(listEl, 'Reasons', reasons);
+      appendGatingSection(listEl, 'Refocus', refocus);
+      listEl.classList.toggle('hidden', !reasons.length && !refocus.length);
+    }
+    const followUps = Array.isArray(pending.followUps) ? pending.followUps : [];
+    if (followupsEl) {
+      if (followUps.length) {
+        followupsEl.textContent = `Follow-up ideas: ${followUps.join(' · ')}`;
+        followupsEl.classList.remove('hidden');
+      } else {
+        followupsEl.classList.add('hidden');
+      }
+    }
+    return;
+  }
+
+  if (applied) {
+    container.classList.remove('hidden');
+    container.classList.add('is-success');
+    if (badge) {
+      badge.textContent = 'Revision applied';
+    }
+    const appended = Array.isArray(applied.appended) ? applied.appended : [];
+    if (messageEl) {
+      const appendedText = appended.length
+        ? `Planner added ${appended.length} follow-up ${appended.length === 1 ? 'query' : 'queries'}.`
+        : 'Planner resumed with revised plan.';
+      messageEl.textContent = `Plan revision applied successfully. ${appendedText}`;
+    }
+    if (listEl) {
+      const reasons = Array.isArray(applied.reasons) ? applied.reasons : [];
+      const refocus = Array.isArray(applied.refocus) ? applied.refocus : [];
+      appendGatingSection(listEl, 'Reasons', reasons);
+      appendGatingSection(listEl, 'Refocus', refocus);
+      listEl.classList.toggle('hidden', !reasons.length && !refocus.length);
+    }
+    if (followupsEl) {
+      if (Array.isArray(applied.appended) && applied.appended.length) {
+        followupsEl.textContent = `Appended queries: ${applied.appended.join(' · ')}`;
+        followupsEl.classList.remove('hidden');
+      } else {
+        followupsEl.textContent = '';
+        followupsEl.classList.add('hidden');
+      }
+    }
+  }
+}
+
+function closeResearchEventStream() {
+  if (state.researchEventSource) {
+    state.researchEventSource.close();
+    state.researchEventSource = null;
+  }
+}
+
+function handleResearchEvent(event) {
+  if (!event || typeof event !== 'object') return;
+  const { type, job_id: jobId, payload } = event;
+  if (jobId && !state.research.jobId) {
+    state.research.jobId = jobId;
+  }
+
+  if (type === 'job.snapshot') {
+    if (payload && typeof payload.state === 'object') {
+      state.research.snapshot = payload.state;
+      hydrateRevisionState(payload.state.metadata || {});
+      let status = payload.state.status || state.research.status || 'running';
+      if (
+        status === 'running'
+        && payload.state.metadata
+        && typeof payload.state.metadata === 'object'
+        && payload.state.metadata.needs_plan_revision
+      ) {
+        status = 'plan_revision_required';
+      }
+      state.research.jobId = payload.state.job_id || state.research.jobId || jobId || null;
+      pushResearchTimelineEntry({
+        title: 'Snapshot',
+        message: `Loaded snapshot with status ${status}`,
+        timestamp: new Date().toISOString(),
+      });
+      setResearchStatus(status, describeResearchStatus(status));
+    }
+    return;
+  }
+
+  if (type === 'job.status') {
+    const status = (payload && payload.status) || 'unknown';
+    const reason = payload && payload.error ? ` (${payload.error})` : '';
+    pushResearchTimelineEntry({
+      title: 'Job status',
+      message: `Status → ${status.toUpperCase()}${reason}`,
+      status,
+      timestamp: new Date().toISOString(),
+    });
+    setResearchStatus(status, describeResearchStatus(status));
+    if (status === 'completed' || status === 'cancelled' || status === 'error') {
+      state.research.pendingRevision = null;
+      state.research.lastRevisionApplied = null;
+      closeResearchEventStream();
+    }
+    return;
+  }
+
+  if (type === 'orchestrator.event') {
+    const payloadEvent = payload?.event || payload?.type;
+    if (payloadEvent !== 'orchestrator.event') return;
+    const data = payload.data || {};
+    const stage = data.stage || data.type || 'orchestrator';
+    const status = data.status || '';
+    const metricsInfo = data.metrics ? formatMetrics(data.metrics) : '';
+    if (stage === 'gating') {
+      if (status === 'plan_revision') {
+        state.research.lastRevisionApplied = null;
+        state.research.pendingRevision = {
+          revisionId: data.revision_id || data.revisionId || `rev-${Date.now()}`,
+          reasons: Array.isArray(data.reasons) ? data.reasons : [],
+          refocus: Array.isArray(data.refocus) ? data.refocus : [],
+          followUps: Array.isArray(data.follow_up_queries) ? data.follow_up_queries : [],
+          alignmentScore: Number.isFinite(data.alignment_score) ? data.alignment_score : null,
+          noveltyScore: Number.isFinite(data.novelty_score) ? data.novelty_score : null,
+          status: 'pending',
+          timestamp: new Date().toISOString(),
+        };
+      } else if (status === 'awaiting_resume') {
+        if (state.research.pendingRevision) {
+          state.research.pendingRevision.status = 'pending';
+        } else {
+          state.research.pendingRevision = {
+            revisionId: data.revision_id || data.revisionId || `rev-${Date.now()}`,
+            reasons: Array.isArray(data.reasons) ? data.reasons : [],
+            refocus: Array.isArray(data.refocus) ? data.refocus : [],
+            followUps: Array.isArray(data.follow_up_queries) ? data.follow_up_queries : [],
+            alignmentScore: Number.isFinite(data.alignment_score) ? data.alignment_score : null,
+            noveltyScore: Number.isFinite(data.novelty_score) ? data.novelty_score : null,
+            status: 'pending',
+            timestamp: new Date().toISOString(),
+          };
+        }
+      } else if (status === 'plan_revision_applied') {
+        state.research.lastRevisionApplied = {
+          revisionId: data.revision_id || data.revisionId || null,
+          appended: Array.isArray(data.appended_queries) ? data.appended_queries : [],
+          reasons: Array.isArray(data.reasons) ? data.reasons : [],
+          refocus: Array.isArray(data.refocus) ? data.refocus : [],
+          timestamp: new Date().toISOString(),
+        };
+        state.research.pendingRevision = null;
+      }
+    }
+    const messageParts = [];
+    if (status) messageParts.push(`Status: ${status}`);
+    if (data.reasoning) messageParts.push(data.reasoning);
+    if (data.recommendation) messageParts.push(`Recommendation: ${data.recommendation}`);
+    if (stage === 'gating' && Array.isArray(data.reasons) && data.reasons.length) {
+      messageParts.push(`Reasons: ${data.reasons.join(' · ')}`);
+    }
+    if (stage === 'gating') {
+      if (Number.isFinite(data.alignment_score)) {
+        messageParts.push(`Alignment ${Math.round(data.alignment_score * 100)}%`);
+      }
+      if (Number.isFinite(data.novelty_score)) {
+        messageParts.push(`Novelty ${Math.round(data.novelty_score * 100)}%`);
+      }
+      if (Array.isArray(data.refocus) && data.refocus.length) {
+        messageParts.push(`Refocus: ${data.refocus.slice(0, 2).join(' | ')}${data.refocus.length > 2 ? ' …' : ''}`);
+      }
+      if (Array.isArray(data.follow_up_queries) && data.follow_up_queries.length) {
+        messageParts.push(`Follow-ups: ${data.follow_up_queries.slice(0, 2).join(' | ')}${data.follow_up_queries.length > 2 ? ' …' : ''}`);
+      }
+      if (Array.isArray(data.appended_queries) && data.appended_queries.length) {
+        messageParts.push(`Appended: ${data.appended_queries.slice(0, 2).join(' | ')}${data.appended_queries.length > 2 ? ' …' : ''}`);
+      }
+    }
+    if (Array.isArray(data.plan_tasks) && data.plan_tasks.length) {
+      const taskSummary = data.plan_tasks
+        .map((task) => task.description || task.id)
+        .filter(Boolean)
+        .slice(0, 4)
+        .join(' · ');
+      if (taskSummary) {
+        messageParts.push(`Plan tasks: ${taskSummary}${data.plan_tasks.length > 4 ? ' …' : ''}`);
+      }
+      const criteriaSummary = data.plan_tasks
+        .map((task) => Array.isArray(task.acceptance_criteria) ? task.acceptance_criteria.slice(0, 2).join('; ') : '')
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(' | ');
+      if (criteriaSummary) {
+        messageParts.push(`Criteria: ${criteriaSummary}${data.plan_tasks.length > 3 ? ' …' : ''}`);
+      }
+      const coverageSummary = data.plan_tasks
+        .map((task) => (Number.isFinite(task.coverage_target) ? `${Math.round(task.coverage_target * 100)}%` : null))
+        .filter(Boolean)
+        .join(', ');
+      if (coverageSummary) {
+        messageParts.push(`Coverage targets: ${coverageSummary}`);
+      }
+      const riskSummary = data.plan_tasks
+        .map((task) => task.risk)
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(' | ');
+      if (riskSummary) {
+        messageParts.push(`Risks: ${riskSummary}${data.plan_tasks.length > 2 ? ' …' : ''}`);
+      }
+    }
+    if (Array.isArray(data.gap_suggestions) && data.gap_suggestions.length) {
+      const gapPreview = data.gap_suggestions.slice(0, 3).join(' · ');
+      messageParts.push(`Gap follow-ups: ${gapPreview}${data.gap_suggestions.length > 3 ? ' …' : ''}`);
+    }
+    if (data.graph_summary && typeof data.graph_summary === 'object') {
+      const totalNodes = data.graph_summary.total_nodes ?? data.graph_summary.nodes_total;
+      const totalEdges = data.graph_summary.total_edges ?? data.graph_summary.edges_total;
+      const summaryPieces = [];
+      if (Number.isFinite(totalNodes)) summaryPieces.push(`nodes=${totalNodes}`);
+      if (Number.isFinite(totalEdges)) summaryPieces.push(`edges=${totalEdges}`);
+      if (summaryPieces.length) {
+        messageParts.push(`Graph: ${summaryPieces.join(', ')}`);
+      }
+    }
+    const message = messageParts.join(' · ');
+    pushResearchTimelineEntry({
+      title: stage,
+      message: message || `Event received from ${stage}`,
+      meta: metricsInfo,
+      status,
+      stage,
+      timestamp: new Date().toISOString(),
+    });
+    if (data.goal_state) {
+      applyGoalSnapshot(data.goal_state);
+    }
+    if (data.metrics) {
+      recordMetrics(stage, status || 'update', data.metrics);
+    }
+    if (data.assessment && typeof data.assessment === 'object') {
+      const assessment = data.assessment;
+      const pieces = [];
+      if (Number.isFinite(assessment.completeness_score)) {
+        pieces.push(`completeness ${Math.round(assessment.completeness_score * 100)}%`);
+      }
+      if (Number.isFinite(assessment.alignment_score)) {
+        pieces.push(`alignment ${Math.round(assessment.alignment_score * 100)}%`);
+      }
+      if (Number.isFinite(assessment.novelty_score)) {
+        pieces.push(`novelty ${Math.round(assessment.novelty_score * 100)}%`);
+      }
+      if (assessment.recommendation) {
+        pieces.push(`recommendation: ${assessment.recommendation}`);
+      }
+      if (pieces.length) {
+        messageParts.push(`Assessment → ${pieces.join(', ')}`);
+      }
+      if (Array.isArray(assessment.refocus_recommendations) && assessment.refocus_recommendations.length) {
+        const refocus = assessment.refocus_recommendations.slice(0, 3).join(' · ');
+        messageParts.push(`Refocus: ${refocus}${assessment.refocus_recommendations.length > 3 ? ' …' : ''}`);
+      }
+      if (Array.isArray(assessment.follow_up_queries) && assessment.follow_up_queries.length) {
+        messageParts.push(`Follow-ups: ${assessment.follow_up_queries.slice(0, 2).join(' | ')}`);
+      }
+    }
+  }
+}
+
+function openResearchEventStream(jobId) {
+  if (!jobId || typeof EventSource === 'undefined') return;
+  if (state.researchEventSource) {
+    state.researchEventSource.close();
+  }
+  const url = API(`/research/${jobId}/events`);
+  const source = new EventSource(url);
+  state.researchEventSource = source;
+  source.onmessage = (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      handleResearchEvent(data);
+    } catch (err) {
+      console.warn('Failed to parse research event', err);
+    }
+  };
+  source.onerror = (err) => {
+    console.warn('Research SSE error', err);
+    if (state.research.status === 'running') {
+      setResearchStatus('running', 'Connection hiccup…waiting to reconnect.');
+    }
+  };
+}
+
+async function refreshResearchState(sessionId) {
+  if (!sessionId) return;
+  try {
+    const jobs = await fetchJSON(`/research?session_id=${encodeURIComponent(sessionId)}`);
+    if (!Array.isArray(jobs) || !jobs.length) {
+      closeResearchEventStream();
+      state.research = {
+        jobId: null,
+        status: 'idle',
+        statusMessage: 'No active research run.',
+        timeline: [],
+        snapshot: null,
+        pendingRevision: null,
+        lastRevisionApplied: null,
+      };
+      renderResearchPanel();
+      return;
+    }
+    const latest = jobs[0];
+    state.research.jobId = latest.job_id;
+    state.research.snapshot = latest.state || null;
+    hydrateRevisionState((latest.state && latest.state.metadata) || {});
+    let status = latest.status || 'idle';
+    if (
+      status === 'running'
+      && latest.state
+      && latest.state.metadata
+      && latest.state.metadata.needs_plan_revision
+    ) {
+      status = 'plan_revision_required';
+    }
+    state.research.status = status;
+    state.research.statusMessage = describeResearchStatus(status);
+    state.research.timeline = [];
+    renderResearchPanel();
+    const streamableStatuses = new Set(['running', 'paused', 'plan_revision_required', 'pause_requested', 'needs_plan_revision']);
+    if (streamableStatuses.has(state.research.status)) {
+      openResearchEventStream(latest.job_id);
+    } else {
+      closeResearchEventStream();
+    }
+  } catch (err) {
+    console.warn('Failed to refresh research state', err);
+  }
+}
+
+async function startResearchRun() {
+  if (!state.currentSession) {
+    alert('Select a session before starting a research run.');
+    return;
+  }
+  const conversation = state.conversations.get(state.currentSession) || [];
+  if (!conversation.length) {
+    alert('Add at least one message before starting a research run.');
+    return;
+  }
+  const messages = conversation.map((msg) => ({ role: msg.role, content: msg.content }));
+  const payload = {
+    session_id: state.currentSession,
+    messages,
+    graph_id: state.sessionGraphs.get(state.currentSession) || null,
+    options: {
+      max_steps: state.iterationLimit || DEFAULT_ITERATION_LIMIT,
+    },
+  };
+  try {
+    state.research.pendingRevision = null;
+    state.research.lastRevisionApplied = null;
+    setResearchStatus('starting', 'Starting research run…');
+    state.research.timeline = [];
+    renderResearchPanel();
+    const response = await fetchJSON('/research', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    state.research.jobId = response.job_id;
+    state.research.status = response.status || 'running';
+    state.research.snapshot = response.state || null;
+    pushResearchTimelineEntry({
+      title: 'Job created',
+      message: `Created job ${response.job_id}`,
+      timestamp: new Date().toISOString(),
+    });
+    renderResearchPanel();
+    openResearchEventStream(response.job_id);
+  } catch (err) {
+    console.error('Failed to start research run', err);
+    setResearchStatus('error', `Failed to start run: ${err.message || err}`);
+  }
+}
+
+async function controlResearchRun(action) {
+  if (!state.research?.jobId) return;
+  const previousRevision = state.research.pendingRevision
+    ? { ...state.research.pendingRevision }
+    : null;
+  if (action === 'resume' && state.research.pendingRevision) {
+    state.research.pendingRevision = {
+      ...state.research.pendingRevision,
+      status: 'acknowledged',
+    };
+    renderResearchPanel();
+  }
+  try {
+    const response = await fetchJSON(`/research/${state.research.jobId}/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    pushResearchTimelineEntry({
+      title: 'Control',
+      message: `${action.charAt(0).toUpperCase()}${action.slice(1)} requested.`,
+      timestamp: new Date().toISOString(),
+    });
+    state.research.status = response.status || state.research.status;
+    state.research.snapshot = response.state || state.research.snapshot;
+    state.research.statusMessage = describeResearchStatus(state.research.status);
+    renderResearchPanel();
+    if (state.research.status === 'completed' || state.research.status === 'cancelled' || state.research.status === 'error') {
+      closeResearchEventStream();
+    } else if (!state.researchEventSource || state.researchEventSource.readyState === EventSource.CLOSED) {
+      openResearchEventStream(state.research.jobId);
+    }
+  } catch (err) {
+    if (action === 'resume' && previousRevision) {
+      state.research.pendingRevision = previousRevision;
+      renderResearchPanel();
+    }
+    console.error(`Failed to ${action} run`, err);
+    pushResearchTimelineEntry({
+      title: 'Control error',
+      message: `Failed to ${action} run: ${err.message || err}`,
+      timestamp: new Date().toISOString(),
+    });
+    setResearchStatus('error', `Failed to ${action} run.`);
+  }
 }
 
 function updateGoalLedgerFromEvent(evt) {

@@ -6,11 +6,15 @@
 
 ## 🎯 Current Focus (Update This!)
 
-**Active Work**: 🔄 **YAML configuration migration finalisation**
-**Status**: Services now read from `config/default.yaml` + `config/local.yaml`; env usage removed
-**Next**: Audit/docs cleanup for remaining `.env` references and onboarding guidance
+**Active Work**: 🧭 **Budget-aware research runner & job controls**
+**Status**: Budget + AgentState in place; background job manager + `/research` API running with pause/cancel support
+**Next**: Flesh out event streaming UI + targeted pause/resume tests (Tasks 011-012)
 
-**Recent Achievements** (Last updated: 2025-10-07):
+**Recent Achievements** (Last updated: 2025-10-09):
+- ✅ **Budget-aware orchestration** — AgentState + Budget persisted, pause/resume/cancel APIs via new JobManager
+- ✅ **Live research SSE events** — EventBus + `/research/{job}/events` stream with UI timeline/controls, enriched plan/graph payloads, critic metrics, and test coverage for completion, pause, cancel flows
+- ✅ **Planner/critic gating** — Acceptance criteria & coverage targets feed alignment/novelty gating; UI highlights refocus recommendations from critic
+- ✅ **Graph UI refinement** — consolidated layout toggle (balanced ⇄ graph focus), persistent sidebar collapse, animated graph renderer with new physics smoothing
 - ✅ **Centralized configuration via YAML** (`config/default.yaml` + `config/local.yaml`), app/services updated to use `CONFIG`
 - ✅ **Refactored to autonomous agent architecture**
 - ✅ Created `BaseResearchAgent` - abstract base for LLM-powered agents
@@ -94,6 +98,7 @@ User → FastAPI (/chat SSE) → IterativeOrchestrator (Gemini Pro)
 
 ### Key Services
 - **LLM** (`app/services/llm.py`) - Gemini + OpenAI integration, streaming
+- **Research job manager** (`app/services/orchestrator/job_manager.py`) - Background runner with pause/resume/cancel controls
 - **URLCache** (`app/services/cache/url_cache.py`) - Session-scoped URL dedup
 - **Graph Store** (`app/services/kg/graph_store.py`) - Memory + Neo4j backends
 - **Memory** (`app/services/memory/`) - Per-agent intrinsic memory with LLM updates
@@ -131,6 +136,11 @@ search:
 graph:
   backend: memory             # switch to neo4j for production
   memory_path: apps/api/data/kg_memory.json
+orchestrator:
+  max_tokens_budget: 0        # per-run token guardrails (0 = disabled)
+  max_wallclock_seconds: 0    # soft wallclock cap in seconds (0 = disabled)
+  alignment_threshold: 0.6    # critic alignment gating threshold
+  novelty_threshold: 0.4      # critic novelty gating threshold
 neo4j:
   uri: bolt://localhost:7687
   username: neo4j
@@ -527,6 +537,24 @@ Keep recent changes here for quick scanning:
 - Integrated Tavily and Brave search providers
 - Added multi-session support with file uploads
 
----
+### 2025-10-09 (Budget-Aware Research Runner)
+- Added `AgentState`/`Budget` models (+ SQLite persistence) capturing iteration timeline, plans, and finalization summaries
+- Iterative orchestrator now responds to pause/cancel signals, emits detailed metadata, and registers budget consumption per iteration
+- Introduced `JobManager` with background asyncio runner plus `/research` API (start, pause, resume, cancel, list jobs)
+- Config gains `orchestrator.max_tokens_budget` & `max_wallclock_seconds`; baseline health test verified
+- Added targeted `tests/test_research_jobs.py` ensuring JobManager handles completion, pause/resume, and cancel flows
+
+### 2025-10-09 (Research Events SSE)
+- Created `EventBus` + `ResearchEvent` pub/sub, emitting job status + orchestrator payloads
+- Added `/research/{job_id}/events` SSE endpoint with snapshot preface + graceful teardown on terminal statuses
+- Extended `tests/test_research_jobs.py` with SSE integration test using ASGI transport to validate stream ordering
+
+### 2025-10-09 (Graph Conversation Layout refresh)
+- Implemented two-state layout toggle (balanced ↔ graph-first) with persistent session storage
+- Added accessible sidebar collapse with hover peek + aria attributes; icons remain usable when collapsed
+- Rebuilt graph layout algorithm (repulsion + spring + smoothing) with animated transitions and refreshed styling
+- Synced repo to `git@github.com:aibozo/gok.git` with clean history; private key files ignored via `.gitignore`
+
+--- 
 
 **Remember**: Keep this file **current, dense, and actionable**. It's your north star.

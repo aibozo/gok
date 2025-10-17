@@ -13,3 +13,7 @@ This directory captures focused follow-up tasks. Each file describes the goal, s
 - [007-agent-memory-sharing.md](007-agent-memory-sharing.md)
 - [008-kg-dedup-quality.md](008-kg-dedup-quality.md)
 - [009-observability-metrics.md](009-observability-metrics.md)
+- [010-budget-aware-runner.md](010-budget-aware-runner.md)
+- [011-live-research-events.md](011-live-research-events.md)
+- [012-planner-discipline-taxonomy.md](012-planner-discipline-taxonomy.md)
+- [013-provenance-quality-safeguards.md](013-provenance-quality-safeguards.md)

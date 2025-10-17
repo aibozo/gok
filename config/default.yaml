@@ -29,6 +29,10 @@ orchestrator:
   max_queries_per_iteration: 4
   max_gap_suggestions: 3
   memory_top_k: 3
+  max_tokens_budget: null
+  max_wallclock_seconds: null
+  alignment_threshold: 0.6
+  novelty_threshold: 0.4
 
 search:
   internet_provider: tavily
